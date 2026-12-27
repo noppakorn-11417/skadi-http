@@ -90,7 +90,7 @@ TLS 1.3, HTTP/2 and WebSockets work as trials and come next, one after the other
 - **The pretended kernel is held against the real ones** with 59 questions, such as "a receive waits, five bytes come, then a reset". io_uring, epoll and kqueue have answered them, and the pretended ones know every answer. Each push asks the kernels of GitHub's machines again, and `sim/ask.sh` asks yours.
 - **The parser** gets 150,000 streams of requests, two thirds of them damaged, whole and in pieces of any size. The same bytes have to give the same answer, and a second parser has to agree.
 
-For this release the real thing answered 750,000 requests of clients that cut, send several at once, stop halfway and disappear, on io_uring and epoll with one thread and with four, and every answer was right. [Http11Probe](https://www.http-probe.com), the judge of HttpArena, gives 170 of 170. AddressSanitizer and ThreadSanitizer had nothing to say.
+For this release the real thing answered a million requests of clients that cut, send several at once, stop halfway and disappear, on io_uring and epoll with one thread and with four, and every answer was right. [Http11Probe](https://www.http-probe.com), the judge of HttpArena, gives 170 of 170. AddressSanitizer and ThreadSanitizer had nothing to say.
 
 **What that does not show:** a real network card, other kernels than Linux 6.12 and 7.0 and macOS 15 and 26, weeks without a pause, and people who want to break in. It is new. Tell us what you find.
 
