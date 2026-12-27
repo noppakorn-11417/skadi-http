@@ -1,0 +1,372 @@
+package world
+
+import "core:fmt"
+import "core:strings"
+
+// A client has a script, which is all that it will ever send, and knows which answers have to come. It judges what it
+// gets byte by byte, and when the connection ends too early it asks whether the server had a right to do that.
+
+Want_Kind :: enum u8 { Now, Wait, Big, Echo, Chunked, Unknown, Broken, Too_Large, Long_Head, Endless, Waits, Head, Old, Whole, Head_Of_Big }
+
+Want :: struct {
+	kind:        Want_Kind,
+	id:          u32,
+	n:           int,       // the size of the body that has to come
+	status:      int,
+	begin, end:  int,       // its bytes in the script
+	begun:       bool,      // the first of them is on its way
+	close:       bool,      // the client asks for the connection to end after it
+	first, last: i64,       // when its first and its last byte came to the machine of the server
+	pause:       int,       // from here in the script on, it waits for a word of the server before it says the rest. 0: it does not wait
+	go_on:       bool,      // that word was there, or it has waited for long enough
+	heard:       bool,      // the word was there
+	asked_at:    i64,       // since when it waits
+}
+
+Client_State :: enum u8 { Coming, Talking, Done }
+
+Client :: struct {
+	sock:      int,
+	state:     Client_State,
+	script:    [dynamic]u8,
+	wants:     [dynamic]Want,
+	// how it behaves
+	ahead:     int,         // so many requests may be without an answer when it writes on
+	pace:      int,         // at most so many bytes at a time
+	gap:       i64,         // between two of them
+	think:     i64,         // before the next request
+	eats:      int,         // at most so many bytes at a time
+	chews:     i64,         // between two of them
+	window:    int,         // so many bytes may wait for it
+	half:      bool,        // says that it has said everything, and still listens
+	stays:     i64,         // after the last answer. -1: until the server ends it
+	breaks_at: int,         // it is gone all of a sudden after so many bytes. -1: never
+	stuck_at:  int,         // it never reads again after so many bytes. -1: always reads
+	// how far it is
+	wire:      [dynamic]u8, // what goes over the network: so much of the script as it may say
+	written:   int,         // and so much of it has gone
+	eaten:     int,
+	answered:  int,
+	write_at:  i64,
+	read_at:   i64,
+	arrive_at: i64,
+	done_at:   i64,         // when the last answer was there
+	at:        i64,         // the next time that it does something
+	ended:     bool,        // it has said that it sends nothing more
+	broke:     bool,
+	saw_end:   bool,
+	saw_reset: bool,
+	lost:      bool,        // its own system threw away what had come, because it did not read in time
+	closing:   bool,        // an answer has said that it is the last one
+	head:      [160]u8,
+	head_len:  int,
+	body_left: int,
+	in_body:   bool,
+	body_at:   int,
+	status:    int,
+	last:      bool,
+	// for the judge
+	moved_at:  i64,         // when bytes came last, or began to wait
+	worst:     i64,         // the longest time that bytes waited for this client
+}
+
+look :: proc(w: ^World, who: int, at: i64 = 0) {
+	c := &w.clients[who]
+	when_ := max(at, w.now)
+	if c.state != .Talking || when_ >= c.at { return }
+	c.at = when_
+	plan(w, when_, .Client, who)
+}
+
+act :: proc(w: ^World, who: int) {
+	c := &w.clients[who]
+	c.at = max(i64)
+	if c.state != .Talking { return }
+	s := &w.socks[c.sock]
+	patience(w, who)
+	if w.failure != "" { return }
+
+	stuck := c.stuck_at >= 0 && c.eaten >= c.stuck_at
+	if w.now >= c.read_at && !stuck {
+		if n := min(s.delivered - c.eaten, c.eats, c.stuck_at - c.eaten if c.stuck_at >= 0 else max(int)); n > 0 {
+			hear(w, who, s.stream[c.eaten:][:n])
+			if w.failure != "" { return }
+			c.eaten += n
+			c.read_at = w.now + c.chews
+			// There is room for more.
+			if s.delivered < len(s.stream) || s.shut { deliver(w, c.sock) }
+		}
+	}
+	if c.eaten == s.delivered && (c.saw_end || c.saw_reset) {
+		judge_the_end(w, who)
+		if !c.ended && !c.saw_reset { c.ended = true; send_end(w, who) }
+		c.state = .Done
+		return
+	}
+
+	quiet := c.ended || c.closing || c.saw_reset
+	if w.now >= c.write_at && !quiet {
+		// What may be said now goes onto the wire, and from there into the network, cut as it comes.
+		if n := may_say(c); c.written == len(c.wire) && n > len(c.wire) {
+			for &k in c.wants { if k.begin >= len(c.wire) && k.begin < n { k.begun = true } }
+			append(&c.wire, ..c.script[len(c.wire):n])
+		}
+		if c.written < len(c.wire) {
+			n := min(len(c.wire) - c.written, c.pace, w.f.receive_buffer - (c.written - s.read))
+			if c.breaks_at >= 0 { n = min(n, c.breaks_at - c.written) }
+			if n > 0 {
+				send(w, who, n)
+				c.write_at = w.now + c.gap
+				for &k in c.wants {
+					if k.end == c.written { c.write_at = w.now + c.think }
+					if k.pause > 0 && k.pause == c.written { k.asked_at = w.now }
+				}
+			}
+			if c.written == c.breaks_at {
+				c.broke = true
+				c.state = .Done
+				c.arrive_at = max(c.arrive_at, w.now + travel(w))
+				plan(w, c.arrive_at, .Reset_To_Server, c.sock)
+				if w.telling { tell(w, "client %d is gone all of a sudden", who) }
+				return
+			}
+		}
+	}
+	if !c.ended {
+		if c.half && c.written == len(c.script) || c.answered == len(c.wants) && c.stays >= 0 && w.now >= c.done_at + c.stays { c.ended = true; send_end(w, who) }
+	}
+
+	// When does it have to look again without being told?
+	next := max(i64)
+	quiet = c.ended || c.closing || c.saw_reset
+	if s.delivered > c.eaten && !(c.stuck_at >= 0 && c.eaten >= c.stuck_at) { next = min(next, max(c.read_at, w.now + 1)) }
+	if !quiet && (c.written < len(c.wire) || may_say(c) > len(c.wire)) {
+		if c.write_at > w.now { next = min(next, c.write_at) } else if w.f.receive_buffer > c.written - s.read { next = min(next, w.now + 1) }
+	}
+	for k in c.wants { if k.asked_at > 0 && !k.go_on { next = min(next, max(k.asked_at + PATIENCE, w.now + 1)) } }
+	if c.answered == len(c.wants) && !c.ended && c.stays >= 0 { next = min(next, max(c.done_at + c.stays, w.now + 1)) }
+	if next != max(i64) { look(w, who, next) }
+}
+
+// may_say is up to where in the script the client may speak now: so many requests ahead of the answers.
+may_say :: proc(c: ^Client) -> int {
+	said := len(c.wire)
+	if said == len(c.script) { return said }
+	k := 0
+	for c.wants[k].end <= said { k += 1 }
+	if k >= c.answered + c.ahead { return said }
+	last := k if c.think > 0 else min(len(c.wants), c.answered + c.ahead) - 1
+	for i in k ..= last { if x := c.wants[i]; x.pause > 0 && !x.go_on { return x.pause } }
+	return c.wants[last].end
+}
+
+// patience: nobody waits for ever before a body. But when nothing else is in the way, the word has to be there by then.
+PATIENCE :: 7000
+
+patience :: proc(w: ^World, who: int) {
+	c := &w.clients[who]
+	s := &w.socks[c.sock]
+	for &k, i in c.wants {
+		if k.asked_at == 0 || k.go_on || w.now < k.asked_at + PATIENCE { continue }
+		k.go_on = true
+		if i != c.answered || c.stuck_at >= 0 || c.eaten < s.delivered || c.worst > w.f.tolerance || s.arrived < c.written || w.stalled || w.memory.refused > 0 || w.stopped_at > 0 || s.accepted == 0 || c.closing || c.saw_end || c.saw_reset { continue }
+		// Its head was cut into pieces, and the last one came late. Or it could only come in when somebody else had left.
+		if w.now - max(s.accepted, s.arrived_at, s.last_ask, c.done_at) < w.f.tolerance + 4 * i64(w.f.net + w.f.net_more) + c.chews { continue }
+		if w.f.descriptors <= len(w.clients) || w.config.slots <= len(w.clients) { continue }
+		fail(w, "client %d waits for a word before it sends a body, and nobody says it", who)
+		return
+	}
+}
+
+send :: proc(w: ^World, who, n: int) {
+	c := &w.clients[who]
+	c.written += n
+	c.arrive_at = max(c.arrive_at, w.now + travel(w))
+	plan(w, c.arrive_at, .To_Server, c.sock, c.written)
+	if w.telling { tell(w, "client %d writes %q", who, string(c.wire[c.written - n:c.written])) }
+}
+
+send_end :: proc(w: ^World, who: int) {
+	c := &w.clients[who]
+	c.arrive_at = max(c.arrive_at, w.now + travel(w))
+	plan(w, c.arrive_at, .End_To_Server, c.sock)
+	if w.telling { tell(w, "client %d says that nothing more comes", who) }
+}
+
+// slow says whether a request took so long to come that the server may give up.
+slow :: proc(w: ^World, k: ^Want) -> bool { return k.first > 0 && (k.last == 0 || k.last - k.first > w.config.request_us - w.f.tolerance) }
+
+hear :: proc(w: ^World, who: int, data: []u8) {
+	c := &w.clients[who]
+	for b in data {
+		if c.closing { fail(w, "client %d gets bytes after the last answer", who); return }
+		if c.in_body {
+			k := &c.wants[c.answered]
+			if c.status == 200 {
+				good: u8
+				text: [32]u8
+				switch k.kind {
+				case .Now, .Old, .Whole: good = fmt.bprintf(text[:], "now %d", k.id)[c.body_at]
+				case .Wait: good = fmt.bprintf(text[:], "wait %d", k.id)[c.body_at]
+				case .Big, .Echo, .Chunked, .Waits: good = big_byte(k.id, c.body_at)
+				case .Head, .Head_Of_Big: fail(w, "client %d only wants the head of answer %d, and gets a body", who, c.answered); return
+				case .Unknown, .Broken, .Too_Large, .Long_Head, .Endless:
+				}
+				if b != good { fail(w, "client %d: byte %d of answer %d is %q and not %q", who, c.body_at, c.answered, rune(b), rune(good)); return }
+			}
+			c.body_at += 1
+			if c.body_at == c.body_left { answer_done(w, who) }
+			continue
+		}
+		if c.head_len == len(c.head) { fail(w, "client %d gets a head without an end", who); return }
+		c.head[c.head_len] = b
+		c.head_len += 1
+		if b != '\n' || c.head_len < 4 || string(c.head[c.head_len - 4:c.head_len]) != "\r\n\r\n" { continue }
+		if w.telling { tell(w, "client %d reads %q", who, string(c.head[:c.head_len])) }
+		head := string(c.head[:c.head_len])
+		c.head_len = 0
+		if head == "HTTP/1.1 100 Continue\r\n\r\n" {
+			if c.answered == len(c.wants) || c.wants[c.answered].pause == 0 || c.wants[c.answered].heard { fail(w, "client %d is told to go on, and has not asked", who); return }
+			c.wants[c.answered].go_on, c.wants[c.answered].heard = true, true
+			continue
+		}
+		number :: proc(s: string) -> (n: int) { for r in s { if r < '0' || r > '9' { break }; n = n * 10 + int(r - '0') }; return }
+		at := strings.index(head, "content-length: ")
+		if !strings.has_prefix(head, "HTTP/1.1 ") || at < 0 { fail(w, "client %d gets something that is no answer: %q", who, head); return }
+		if c.answered == len(c.wants) { fail(w, "client %d gets an answer that it has not asked for: %q", who, head); return }
+		status, size := number(head[9:]), number(head[at + 16:])
+		c.last = strings.contains(head, "connection: close")
+		k := &c.wants[c.answered]
+		c.status = status
+		if status == 500 && w.memory.refused > 0 { c.lost = true; c.closing = true; return }
+		if status != k.status && !(status == 408 && slow(w, k)) { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
+		if status == k.status && size != k.n { fail(w, "client %d: answer %d has %d bytes and not %d", who, c.answered, size, k.n); return }
+		if (k.close || status >= 400 && status != 404) && !c.last { fail(w, "client %d: answer %d does not say that it is the last one", who, c.answered); return }
+		if c.last && !k.close && (status < 400 || status == 404) && w.stopped_at == 0 { fail(w, "client %d: answer %d is the last one for no reason", who, c.answered); return }
+		c.in_body, c.body_at, c.body_left = true, 0, size if k.kind != .Head && k.kind != .Head_Of_Big else 0
+		if c.body_left == 0 { answer_done(w, who) }
+	}
+}
+
+answer_done :: proc(w: ^World, who: int) {
+	c := &w.clients[who]
+	c.in_body = false
+	c.answered += 1
+	c.closing = c.last
+	c.done_at = w.now
+	c.write_at = max(c.write_at, w.now + c.think)
+}
+
+// judge_the_end: the server has ended a connection. If there are answers missing, it needs a reason.
+judge_the_end :: proc(w: ^World, who: int) {
+	c := &w.clients[who]
+	s := &w.socks[c.sock]
+	if c.lost || s.refused || w.memory.refused > 0 || s.accepted == 0 { return }
+	// The server had to stop, and nobody had any time left.
+	if out_of_time(w) { return }
+	unread := max(c.worst, w.now - c.moved_at if s.delivered < len(s.stream) else 0) > w.config.write_us - w.f.tolerance
+	if c.answered == len(c.wants) || c.closing { return }
+	k := &c.wants[c.answered]
+	// It was idle for too long, and the next request had not come, or came at the last moment.
+	idle_at := max(s.accepted, s.taken_at) + w.config.idle_us
+	if k.first == 0 && w.now >= idle_at || k.first > idle_at - w.f.tolerance { return }
+	// The server had to stop, and the next request came after that.
+	if w.stopped_at > 0 && (k.first == 0 || k.first > w.stopped_at - w.f.tolerance) { return }
+	if unread { return }
+	if slow(w, k) { fail(w, "client %d was too slow, and nobody tells it", who); return }
+	fail(w, "client %d gets %d of %d answers, and then the connection ends", who, c.answered, len(c.wants))
+}
+
+// write_script makes up what a client will say.
+write_script :: proc(w: ^World, who, count: int) {
+	c := &w.clients[who]
+	b := strings.builder_from_slice(w.paper[:])
+	for i in 0 ..< count {
+		id := u32(who * 16 + i + 1)
+		k := Want{id = id, status = 200, begin = strings.builder_len(b)}
+		kinds := [?]Want_Kind{.Now, .Now, .Now, .Wait, .Wait, .Big, .Big, .Echo, .Echo, .Chunked, .Chunked, .Unknown, .Broken, .Too_Large, .Long_Head, .Endless, .Waits, .Waits, .Head, .Old, .Whole, .Head_Of_Big}
+		k.kind = kinds[pick(&w.c, len(kinds) if !w.c.small else 7)]
+		k.close = chance(&w.c, w.f.asks_to_close)
+		last := "connection: close\r\n" if k.close else ""
+		text: [32]u8
+		switch k.kind {
+		case .Now:
+			k.n = len(fmt.bprintf(text[:], "now %d", id))
+			fmt.sbprintf(&b, "GET /now/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", id, last)
+		case .Wait:
+			k.n = len(fmt.bprintf(text[:], "wait %d", id))
+			fmt.sbprintf(&b, "GET /wait/%d/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", pick(&w.c, 30_000) if !w.c.small else pick(&w.c, 2) * 1000, id, last)
+		case .Big, .Head_Of_Big:
+			k.n = 1 + pick(&w.c, w.f.big) if !w.c.small else 90
+			fmt.sbprintf(&b, "%s /big/%d/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", "GET" if k.kind == .Big else "HEAD", k.n, id, last)
+		case .Echo, .Too_Large:
+			k.n = pick(&w.c, w.config.body_max + 1) if k.kind == .Echo else w.config.body_max + 1 + pick(&w.c, 300)
+			fmt.sbprintf(&b, "POST /echo HTTP/1.1\r\nhost: a\r\ncontent-length: %d\r\n%s\r\n", k.n, last)
+			for j in 0 ..< k.n { strings.write_byte(&b, big_byte(id, j)) }
+			if k.kind == .Too_Large { k.n, k.status = 0, 413 }
+		case .Chunked:
+			k.n = pick(&w.c, w.config.body_max + 1)
+			piece := 1 + pick(&w.c, 40) if pick(&w.c, 6) != 1 else 1000
+			fmt.sbprintf(&b, "POST /echo HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n%s\r\n", last)
+			// The bytes around the chunks have a limit too, however they arrive: a hundred, and eight for each byte of the body.
+			Around :: struct { size, n: int, over: bool, w: ^World }
+			x := Around{w = w}
+			around :: proc(b: ^strings.Builder, x: ^Around, s: string) {
+				strings.write_string(b, s)
+				for _ in s { x.n += 1; if x.n > x.w.config.extra_max + 8 * x.size { x.over = true } }
+			}
+			long := pick(&w.c, 6) == 1
+			for at := 0; at < k.n; at += piece {
+				size := min(piece, k.n - at)
+				around(&b, &x, fmt.bprintf(text[:], "%x", size))
+				if long { around(&b, &x, ";x=\""); for _ in 0 ..< pick(&w.c, 120) { around(&b, &x, "y") }; around(&b, &x, "\"") }
+				around(&b, &x, "\r\n")
+				x.size += size
+				for j in at ..< at + size { strings.write_byte(&b, big_byte(id, j)) }
+				around(&b, &x, "\r\n")
+			}
+			around(&b, &x, "0\r\n")
+			if pick(&w.c, 4) == 1 { around(&b, &x, "x-sum: 1\r\n") }
+			around(&b, &x, "\r\n")
+			if x.over { k.n, k.status = 0, 413 }
+		case .Waits:
+			// With a long body somebody first asks whether anybody wants it.
+			k.n = 1 + pick(&w.c, w.config.body_max)
+			in_chunks := pick(&w.c, 3) == 1
+			fmt.sbprintf(&b, "POST /echo HTTP/1.1\r\nhost: a\r\nexpect: 100-Continue\r\n%s\r\n%s\r\n", "transfer-encoding: chunked" if in_chunks else fmt.bprintf(text[:], "content-length: %d", k.n), last)
+			k.pause = strings.builder_len(b)
+			if in_chunks { fmt.sbprintf(&b, "%x\r\n", k.n) }
+			for j in 0 ..< k.n { strings.write_byte(&b, big_byte(id, j)) }
+			if in_chunks { strings.write_string(&b, "\r\n0\r\n\r\n") }
+		case .Head:
+			k.n = len(fmt.bprintf(text[:], "now %d", id))
+			fmt.sbprintf(&b, "HEAD /now/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", id, last)
+		case .Old:
+			k.n, k.close = len(fmt.bprintf(text[:], "now %d", id)), true
+			fmt.sbprintf(&b, "GET /now/%d HTTP/1.0\r\n\r\n", id)
+		case .Whole:
+			k.n = len(fmt.bprintf(text[:], "now %d", id))
+			fmt.sbprintf(&b, "GET HTTP://b:80/now/%d?x HTTP/1.1\r\nhost: a\r\n%s\r\n", id, last)
+		case .Unknown:
+			k.status = 404
+			fmt.sbprintf(&b, "GET /nowhere HTTP/1.1\r\nhost: a\r\n%s\r\n", last)
+		case .Broken:
+			k.status = 400
+			strings.write_string(&b, "GET /now/1 HTTP/1.1\r\nho st: a\r\n\r\n")
+		case .Long_Head:
+			k.status = 431
+			strings.write_string(&b, "GET /now/1 HTTP/1.1\r\nhost: a\r\nx: ")
+			for _ in 0 ..< w.config.head_max + pick(&w.c, 200) { strings.write_byte(&b, 'x') }
+			strings.write_string(&b, "\r\n\r\n")
+		case .Endless:
+			// A head that never ends. The server has to stop reading, and may not wait until it is whole.
+			k.status = 431
+			strings.write_string(&b, "GET /now/1 HTTP/1.1\r\nhost: a\r\nx: ")
+			for _ in 0 ..< 3000 { strings.write_byte(&b, 'x') }
+		}
+		k.end = strings.builder_len(b)
+		append(&c.wants, k)
+		if k.kind == .Endless { break }
+	}
+	append(&c.script, strings.to_string(b))
+}

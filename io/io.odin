@@ -1,0 +1,64 @@
+// package skadi_io is what a server and a kernel say to each other. A server gets completions and gives back requests, and never
+// calls anything by itself. So the same server runs on io_uring, and in a simulation that only pretends to be one.
+package skadi_io
+
+Kind :: enum u8 {
+	None,
+	Give,       // a receive buffer is free again. This takes effect at once, before the requests that come after it
+	Accept,     // connections: a completion for each, until one comes without More
+	Recv,       // what a client sends, each time in the next free buffer, until a completion comes without More
+	Send,       // as many of the bytes as there is room for. They have to stay where they are until the completion
+	Unread,     // how many bytes have come that nobody has taken. What is taken later is reported later. Or that the client is gone
+	Untaken,    // how many bytes have been sent that the client has not taken yet
+	Shutdown,   // nothing more will be sent. With `both` nothing more is received either, and that ends whatever still waits
+	Cancel,     // ends the request `target`, or every request for the descriptor when there is no target. io_uring looks for it in
+	            // a list that can be very long, so it is for what happens rarely
+	Close,
+	Bell,       // another thread has something for this one. Only ../loop hears it
+	Stray,      // the close of a connection for which there was no room. Only the user data says so
+}
+
+// User comes back with every completion. The generation says which connection the slot had when the request was made.
+User :: bit_field u64 {
+	slot: u32  | 32,
+	gen:  u32  | 24,
+	kind: Kind | 8,
+}
+
+Op :: struct {
+	kind:   Kind,
+	buffer: u16,
+	fd:     i32,
+	user:   User,
+	target: User,
+	data:   []u8,
+	now:    bool,      // a send that does not wait for room: without any it fails with AGAIN
+	both:   bool,
+}
+
+Flag  :: enum u8 { More, Buffer }
+Flags :: bit_set[Flag; u8]
+
+Completion :: struct {
+	user:   User,
+	res:    i32,
+	flags:  Flags,
+	buffer: u16,
+	at:     u32,       // where in the buffer it begins. Several completions can share one, and each gives it back
+}
+
+// The numbers of Linux.
+NOT_FOUND     :: -2
+INTERRUPTED   :: -4
+BAD           :: -9
+AGAIN         :: -11
+NO_MEMORY     :: -12
+NO_FILES      :: -23    // in the whole system, and TOO_MANY in this process
+TOO_MANY      :: -24
+PIPE          :: -32
+ABORTED       :: -103
+RESET         :: -104
+NO_BUFFERS    :: -105
+NOT_CONNECTED :: -107
+ALREADY       :: -114
+CANCELED      :: -125

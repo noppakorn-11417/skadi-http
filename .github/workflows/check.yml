@@ -1,0 +1,36 @@
+# Every push runs ./check on Linux and on macOS. On Linux the library is also tried where io_uring is forbidden.
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { machine: ubuntu-24.04,     odin: linux-amd64, sum: 891edd28dd430925b1d22de0d73e731eb9a74d049bf16ee50244e970b94c00c3 }
+          - { machine: ubuntu-24.04-arm, odin: linux-arm64, sum: f63eb955fb6b896ef45e32cd0107a0a5377aefd90f275f3fb3ab3fcaef9a72e3 }
+          - { machine: macos-15,         odin: macos-arm64, sum: 01f5c5149b86472ada5637d78bd8f21d65ff33c50039516bcc6358f321c138a1 }
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get Odin dev-2026-12a
+        run: |
+          curl -fsSL --retry 3 -o odin.tar.gz https://github.com/odin-lang/Odin/releases/download/dev-2026-12a/odin-${{ matrix.odin }}-dev-2026-12a-christmas.tar.gz
+          echo "${{ matrix.sum }}  odin.tar.gz" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/odin" && tar -xzf odin.tar.gz -C "$RUNNER_TEMP/odin" --strip-components 1
+          echo "ODIN=$RUNNER_TEMP/odin/odin" >>"$GITHUB_ENV"
+      - run: uname -a && "$ODIN" version && ./check

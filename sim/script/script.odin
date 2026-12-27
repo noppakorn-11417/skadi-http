@@ -1,0 +1,129 @@
+// package script has small questions about a kernel, which the real one and the pretended one both get.
+package script
+
+import "core:fmt"
+import "core:strings"
+import io "../../io"
+
+Ask     :: struct { kind: io.Kind, name: u32, size: int, target: io.Kind, of: u32, now, both: bool }   // the server wants something
+Write   :: struct { size: int }                                                       // the client sends
+End     :: struct {}                                                                  // and sends nothing more
+Break   :: struct {}                                                                  // it is gone, with a reset
+Read    :: struct {}                                                                  // it reads what is there
+Quiet   :: struct {}                                                                  // until nothing happens any more
+Now     :: struct {}                                                                  // everything until here goes to the kernel at once
+Buffers :: struct { count: int }
+Fill    :: struct {}                                                                  // the server sends until there is no room for a single byte
+Come    :: struct {}                                                                  // somebody connects. This and what follows only with `door`
+Room    :: struct { count: int }                                                      // so many descriptors are free from now on
+Step    :: union { Ask, Write, End, Break, Read, Quiet, Now, Buffers, Fill, Come, Room }
+
+// With `door` nobody is there at first, and a request for a connection is for the one that came in last.
+Script :: struct { name: string, steps: []Step, small, door: bool, times: int }
+End_Kind :: enum { Open, End, Reset }
+
+RECV :: Ask{kind = .Recv, name = 1}
+AGAIN :: Ask{kind = .Recv, name = 2}
+STOP :: Ask{kind = .Cancel, name = 1, target = .Recv, of = 1}
+ALL_OF_IT :: Ask{kind = .Cancel, name = 2}
+ACCEPT :: Ask{kind = .Accept, name = 1}
+NO_MORE :: Ask{kind = .Cancel, name = 1, target = .Accept, of = 1}
+UNREAD :: Ask{kind = .Unread, name = 1}
+UNTAKEN :: Ask{kind = .Untaken, name = 1}
+BOTH :: Ask{kind = .Shutdown, name = 1, both = true}
+
+ALL := []Script {
+	{name = "data, more, end",               steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Quiet{}, Write{3}, Quiet{}, End{}, Quiet{}}},
+	{name = "data and end at once",          steps = {Buffers{4}, RECV, Quiet{}, Write{5}, End{}, Quiet{}}},
+	{name = "armed after everything",        steps = {Buffers{4}, Write{5}, End{}, RECV, Quiet{}}},
+	{name = "again after the end",           steps = {Buffers{4}, End{}, RECV, Quiet{}, AGAIN, Quiet{}}},
+	{name = "no buffer",                     steps = {RECV, Quiet{}, Write{5}, Quiet{}}},
+	{name = "more than the buffers",         steps = {Buffers{2}, Write{150}, RECV, Quiet{}, Buffers{1}, AGAIN, Quiet{}}},
+	{name = "reset, nothing before",         steps = {Buffers{4}, RECV, Quiet{}, Break{}, Quiet{}}},
+	{name = "reset after data",              steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Quiet{}, Break{}, Quiet{}}},
+	{name = "reset right after data",        steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Break{}, Quiet{}}, times = 2000},
+	{name = "reset before it is armed",      steps = {Buffers{4}, Write{5}, Break{}, Quiet{}, RECV, Quiet{}, AGAIN, Quiet{}}},
+	{name = "asked again after a reset",     steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Break{}, Quiet{}, STOP, Quiet{}, AGAIN, Quiet{}}, times = 2000},
+	{name = "cancel",                        steps = {Buffers{4}, RECV, Quiet{}, STOP, Quiet{}}},
+	{name = "cancel nothing",                steps = {STOP, Quiet{}}},
+	{name = "cancel while data comes",       steps = {Buffers{4}, RECV, Quiet{}, Write{5}, STOP, Quiet{}, AGAIN, Quiet{}}},
+	{name = "cancel with the receive",       steps = {Buffers{4}, Write{5}, RECV, STOP, Quiet{}, AGAIN, Quiet{}}},
+	{name = "cancel everything",             steps = {Buffers{4}, RECV, Ask{kind = .Send, name = 1, size = 1 << 20}, Quiet{}, ALL_OF_IT, Quiet{}}, small = true},
+	{name = "send",                          steps = {Ask{kind = .Send, name = 1, size = 5}, Quiet{}, Read{}}},
+	{name = "send after the client's end",   steps = {End{}, Quiet{}, Ask{kind = .Send, name = 1, size = 5}, Quiet{}, Read{}}},
+	{name = "send after a reset",            steps = {Break{}, Quiet{}, Ask{kind = .Send, name = 1, size = 5}, Quiet{}, Ask{kind = .Send, name = 2, size = 5}, Quiet{}}},
+	{name = "send after shutdown",           steps = {Ask{kind = .Shutdown, name = 1}, Quiet{}, Ask{kind = .Send, name = 1, size = 5}, Quiet{}, Read{}}},
+	{name = "send and shutdown at once",     steps = {Ask{kind = .Send, name = 1, size = 5}, Ask{kind = .Shutdown, name = 1}, Quiet{}, Read{}}},
+	{name = "shutdown after a reset",        steps = {Break{}, Quiet{}, Ask{kind = .Shutdown, name = 1}, Quiet{}}},
+	{name = "close",                         steps = {Ask{kind = .Close, name = 1}, Quiet{}, Read{}}},
+	{name = "close with a receive armed",    steps = {Buffers{4}, RECV, Quiet{}, Ask{kind = .Close, name = 1}, Quiet{}, Read{}, STOP, Quiet{}, Read{}}},
+	{name = "close with unread data",        steps = {Write{5}, Quiet{}, Ask{kind = .Close, name = 1}, Quiet{}, Read{}}},
+	{name = "answer, close, unread data",    steps = {Write{5}, Quiet{}, Ask{kind = .Send, name = 1, size = 5}, Quiet{}, Ask{kind = .Close, name = 1}, Quiet{}, Read{}}},
+	{name = "data after the close",          steps = {Ask{kind = .Send, name = 1, size = 5}, Quiet{}, Ask{kind = .Close, name = 1}, Quiet{}, Write{5}, Quiet{}, Read{}}},
+	{name = "shutdown and close at once",    steps = {Ask{kind = .Shutdown, name = 1}, Ask{kind = .Close, name = 1}, Quiet{}, Read{}}, times = 500},
+	{name = "how much is unread",            steps = {Buffers{4}, Write{5}, Quiet{}, UNREAD, Quiet{}, RECV, Quiet{}, Ask{kind = .Unread, name = 2}, Quiet{}}},
+	{name = "unread, and the end behind it", steps = {Write{5}, End{}, Quiet{}, UNREAD, Quiet{}}},
+	{name = "unread after a reset",          steps = {Write{5}, Break{}, Quiet{}, UNREAD, Quiet{}}},
+	{name = "unread while it comes",         steps = {Buffers{1}, RECV, Quiet{}, Write{150}, UNREAD, Quiet{}}, times = 500},
+	{name = "armed and unread at once",      steps = {Buffers{4}, Write{150}, Quiet{}, RECV, UNREAD, Quiet{}}},
+	{name = "unread after a reset, no data",  steps = {Break{}, Quiet{}, UNREAD, Quiet{}, Ask{kind = .Unread, name = 2}, Quiet{}}},
+	{name = "unread, nobody has said that it is gone", steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Break{}, Quiet{}, UNREAD, Quiet{}}, times = 500},
+	{name = "nothing is untaken",            steps = {Ask{kind = .Send, name = 1, size = 5}, Quiet{}, UNTAKEN, Quiet{}}},
+	{name = "both ways, a receive waits",    steps = {Buffers{4}, RECV, Quiet{}, BOTH, Quiet{}, Read{}}},
+	{name = "both ways, unread data",        steps = {Buffers{4}, Write{5}, Quiet{}, RECV, BOTH, Quiet{}}},
+	{name = "both ways, a send waits",       steps = {Fill{}, Ask{kind = .Send, name = 1, size = 5}, Quiet{}, BOTH, Quiet{}}, small = true},
+	{name = "both ways after a reset",       steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Break{}, Quiet{}, BOTH, Quiet{}}, times = 500},
+	{name = "data, and both ways at once",   steps = {Buffers{4}, RECV, Quiet{}, Write{5}, BOTH, Quiet{}, Ask{kind = .Shutdown, name = 2, both = true}, Quiet{}}, times = 500},
+	{name = "data, a reset, both ways at once", steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Break{}, BOTH, Quiet{}, Ask{kind = .Shutdown, name = 2, both = true}, Quiet{}}, times = 500},
+	{name = "one way, then both",            steps = {Buffers{4}, RECV, Quiet{}, Ask{kind = .Shutdown, name = 1}, Quiet{}, Ask{kind = .Shutdown, name = 2, both = true}, Quiet{}}},
+	{name = "a send that does not wait",     steps = {Ask{kind = .Send, name = 1, size = 5, now = true}, Quiet{}, Read{}}},
+	{name = "a send that would have to wait", steps = {Fill{}, Ask{kind = .Send, name = 1, size = 5, now = true}, Quiet{}}, small = true},
+	{name = "waits, is canceled, asks again", steps = {Fill{}, Ask{kind = .Send, name = 1, size = 5}, Quiet{}, Ask{kind = .Cancel, name = 1, target = .Send, of = 1}, Quiet{}, Ask{kind = .Send, name = 2, size = 5, now = true}, Quiet{}}, small = true},
+	{name = "accept, one comes",             door = true, steps = {ACCEPT, Quiet{}, Come{}, Quiet{}}},
+	{name = "accept, one is there",          door = true, steps = {Come{}, ACCEPT, Quiet{}}},
+	{name = "accept, two come",              door = true, steps = {ACCEPT, Quiet{}, Come{}, Come{}, Quiet{}}},
+	{name = "accept, two are there",         door = true, steps = {Come{}, Come{}, ACCEPT, Quiet{}}},
+	{name = "accept, gone before",           door = true, steps = {Buffers{4}, Come{}, Break{}, Quiet{}, ACCEPT, Quiet{}, AGAIN, Quiet{}}},
+	{name = "accept, gone with data",        door = true, steps = {Buffers{4}, Come{}, Write{5}, Break{}, Quiet{}, ACCEPT, Quiet{}, AGAIN, Quiet{}}},
+	{name = "no descriptor, nobody comes",   door = true, steps = {Room{0}, ACCEPT, Quiet{}}},
+	{name = "no descriptor, one is there",   door = true, steps = {Room{0}, Come{}, ACCEPT, Quiet{}}},
+	{name = "one descriptor, two come",      door = true, steps = {Room{1}, ACCEPT, Quiet{}, Come{}, Come{}, Quiet{}}},
+	{name = "one descriptor, two are there", door = true, steps = {Room{1}, Come{}, Come{}, ACCEPT, Quiet{}}},
+	{name = "no more, nobody comes",         door = true, steps = {ACCEPT, Quiet{}, NO_MORE, Quiet{}}},
+	{name = "no more, while one comes",      door = true, steps = {ACCEPT, Quiet{}, Come{}, NO_MORE, Quiet{}}, times = 500},
+	{name = "no more, at once",              door = true, steps = {Come{}, ACCEPT, NO_MORE, Quiet{}}, times = 500},
+}
+
+// write_down adds a completion to a line. How the bytes were cut does not matter, only how many came in a row.
+write_down :: proc(line: ^strings.Builder, c: io.Completion) {
+	if c.user.kind == .Stray { return }
+	res := int(c.res)
+	if c.user.kind == .Cancel && res >= 0 { res = 0 }   // the real one says how many
+	s := strings.to_string(line^)
+	name := fmt.tprintf("%v%d ", c.user.kind, c.user.slot)
+	if c.user.kind == .Recv && res > 0 {
+		// Bytes for the same receive go into the piece before.
+		if i := strings.last_index(s, "; "); i < 0 || true {
+			from := i + 2 if i >= 0 else 0
+			last := s[from:]
+			if strings.has_prefix(last, name) && strings.has_suffix(last, " bytes") {
+				n := 0
+				for r in last[len(name):] { if r < '0' || r > '9' { break }; n = n * 10 + int(r - '0') }
+				resize(&line.buf, from)
+				fmt.sbprintf(line, "%s%d bytes", name, n + res)
+				if .More not_in c.flags { strings.write_string(line, ", ended") }
+				return
+			}
+		}
+	}
+	if len(s) > 0 { strings.write_string(line, "; ") }
+	switch {
+	case c.user.kind == .Recv && res > 0: fmt.sbprintf(line, "%s%d bytes", name, res)
+	case c.user.kind == .Accept && res >= 0: fmt.sbprintf(line, "%ssomebody", name)
+	case c.user.kind == .Send && res > 0: fmt.sbprintf(line, "%staken", name)
+	case: fmt.sbprintf(line, "%s%d", name, res)
+	}
+	if (c.user.kind == .Recv || c.user.kind == .Accept) && .More not_in c.flags { strings.write_string(line, ", ended") }
+}
+
+read_name :: proc(n: int, end: End_Kind) -> string { return fmt.tprintf("; [client has %d, %v]", n, end) }

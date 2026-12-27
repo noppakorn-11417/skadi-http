@@ -1,0 +1,119 @@
+<h1 align="center">skadi</h1>
+
+<p align="center">
+    <em>An HTTP/1.1 server library in Odin, and nothing but Odin.</em>
+</p>
+
+<p align="center">
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+<a href="https://odin-lang.org"><img src="https://img.shields.io/badge/language-Odin-60AFFE" alt="Language: Odin"></a>
+<img src="https://img.shields.io/badge/status-early-orange" alt="Status: early">
+</p>
+
+---
+
+**skadi** runs on io_uring, epoll and kqueue with the same code. It has no C library and no dependency. The part that decides everything never calls the kernel, so it can also live in a world that only pretends, and there it is tried a million times in a few seconds.
+
+```odin
+package hello
+
+import skadi "skadi-http"
+
+main :: proc() {
+	skadi.serve({port = 8080, handler = proc(q: ^skadi.Request, r: ^skadi.Response) {
+		switch skadi.path(q) {
+		case "/": skadi.text(r, "hello")
+		case:     skadi.text(r, "no such page", 404)
+		}
+	}})
+}
+```
+
+## Highlights
+
+- **All of HTTP/1.1 that a server needs:** connections that stay open, several requests at once, bodies with a length and in chunks, `Expect: 100-continue`, `HEAD`. What two servers could read differently is refused.
+- **A thread for each processor,** and each new connection goes to the one that has the fewest.
+- **Answers that come later.** A handler that has to wait takes a ticket, and any thread gives the answer.
+- **Limits for everything a client can do:** a slow request, a slow reader, a head or a body that is too long, a connection that says nothing. A client is only blamed for its own time: before it has to go, the kernel is asked whether something of it lies there unread.
+- **An idle connection takes 272 bytes** here, and about 4 KB in the kernel.
+- **It ends in order:** after SIGTERM nobody new comes in, and everybody gets the answer that he waits for.
+
+## Quick start
+
+You need [Odin](https://odin-lang.org) dev-2026-12, on Linux or on macOS.
+
+```console
+$ git clone https://github.com/noppakorn-11417/skadi-http.git
+$ cd skadi-http
+$ odin run examples/hello -o:speed
+$ curl "localhost:8080/?name=Fenris"
+```
+
+To use it, put the folder next to your program or into a collection, and import it.
+
+## What a handler can do
+
+| | |
+|---|---|
+| `method(q)`, `path(q)`, `query(q)`, `host(q)` | What the client wants. The path is as it was written: `unescape` makes `%20` a space |
+| `param(q, "page")` | One value of the query |
+| `header(q, "accept")` | A field, whatever its large letters. `field(q, i)` gives all of them, of which there are `q.count` |
+| `q.body` | The whole body |
+| `text`, `html`, `json`, `bytes` | The answer: `skadi.json(r, data, 201)` |
+| `static` | A body that stays where it is, such as a file from `#load`. It is sent piece by piece |
+| `header(r, "location", "/")` | One more field. It refuses what would end the line, so no client can write fields of its own |
+| `later(r)` | A ticket for an answer that comes later: `skadi.answer(ticket, response)`, once and from any thread. See [examples/later](examples/later/main.odin) |
+
+The handler runs on the thread that has the connection, so it may not wait for anything that takes long. What it takes from `context.temp_allocator` is gone after its answer, and so is the request. The answer is copied before that. When a handler crashes, the program does.
+
+`serve` runs until SIGINT or SIGTERM. A program that wants to go on uses `start`, `stop` and `wait`. [serve.odin](serve.odin) says what can be set: address, port, threads, limits and times. The system has a limit of its own for how many connections there can be: `ulimit -n`.
+
+**Which kernel?** On Linux 6.12 and newer it takes io_uring where that is allowed, and epoll everywhere else. Docker forbids io_uring by default. With `engine = .Ready` it is always epoll.
+
+## What is not there yet
+
+- **HTTPS.** Put a proxy in front, such as Caddy, nginx or HAProxy.
+- HTTP/2, HTTP/3 and WebSockets.
+- Bodies that a handler reads while they come. A body is whole when the handler sees it, and at most 1 MB unless you say otherwise.
+- A router, compression, and files from a disk.
+- Windows.
+
+TLS 1.3, HTTP/2 and WebSockets work as trials and come next, one after the other.
+
+## How it is tested
+
+`./check` runs all of this, in half a minute on an M5.
+
+- **The simulation** ([sim](sim/README.md)) is a kernel, a network and clients that only pretend. It cuts every read and every write, delays, loses, reorders, refuses memory and lets clients disappear, up to 70,000 worlds a second. The same seed is the same world on every machine, so whatever goes wrong goes wrong again.
+- **Mistakes that are put in on purpose.** 74 of them, such as a buffer that goes back twice or a clock that is not stopped. The simulation finds each, half of them within ten worlds. A test that cannot find a mistake is not worth much.
+- **Every way to change 96 small stories** in up to two places: 260,000 in a second. In up to three it is 8.7 million, and that was done once for this release.
+- **The pretended kernel is held against the real ones** with 59 questions, such as "a receive waits, five bytes come, then a reset". io_uring, epoll and kqueue have answered them, and the pretended ones know every answer.
+- **The parser** gets 150,000 streams of requests, two thirds of them damaged, whole and in pieces of any size. The same bytes have to give the same answer, and a second parser has to agree.
+
+For this release the real thing answered 730,000 requests of clients that cut, send several at once, stop halfway and disappear, on io_uring and epoll with one thread and with four, and every answer was right. [Http11Probe](https://www.http-probe.com), the judge of HttpArena, gives 170 of 170. AddressSanitizer and ThreadSanitizer had nothing to say.
+
+**What that does not show:** a real network card, other kernels than Linux 6.12 and macOS 26, weeks without a pause, and people who want to break in. It is new. Tell us what you find.
+
+## How fast it is
+
+A small answer on an open connection takes 2.0 µs of a processor with io_uring and 2.5 with epoll, with everything that the kernel does for it (Apple M5, Linux 6.12 in a virtual machine, one thread, 64 clients). Most of that is the kernel's.
+
+## How it is made
+
+```
+skadi.odin, serve.odin    what a program calls, and the threads
+core/                     the server: `step` hears what has happened and what time it is, and says what it wants next
+h1/, head/                requests out of a stream that comes in any pieces
+loop/, ring/, ready/      io_uring, and epoll and kqueue, behind the same words
+io/                       those words
+due/                      which connection has to be looked at by now: two bytes for each
+sim/                      the simulation, and what else is only for tests
+```
+
+There is one rule in `core`: `advance` looks at a connection and does whatever it needs next, and it may be called at any time. So nothing depends on having noticed an event at the right moment, and most mistakes of servers are just that.
+
+`h1` can be used without the rest. It takes bytes and gives requests, calls nobody, and copies nothing when a request comes whole.
+
+## License
+
+[MIT](LICENSE)
