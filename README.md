@@ -12,7 +12,7 @@
 
 ---
 
-**skadi** runs on io_uring, epoll and kqueue with the same code. It has no C library and no dependency. The part that decides everything never calls the kernel, so it can also live in a world that only pretends, and there it is tried a million times in a few seconds.
+**skadi** runs on io_uring, epoll and kqueue with the same code. It has no C library and no dependency. It is an engine, as hyper is one for Rust: it speaks the protocol and looks after the connections, and leaves routes and middleware to whoever stands on it. The part that decides everything never calls the kernel, so it can also live in a world that only pretends, and there it is tried a million times in a few seconds.
 
 ```odin
 package hello
@@ -75,10 +75,11 @@ The handler runs on the thread that has the connection, so it may not wait for a
 - **HTTPS.** Put a proxy in front, such as Caddy, nginx or HAProxy.
 - HTTP/2, HTTP/3 and WebSockets.
 - Bodies that a handler reads while they come. A body is whole when the handler sees it, and at most 1 MB unless you say otherwise.
-- A router, compression, and files from a disk.
 - Windows.
 
 TLS 1.3, HTTP/2 and WebSockets work as trials and come next, one after the other.
+
+A router, middleware, cookies, compression and files from a disk are not planned. They belong to a framework, and this is what one can stand on.
 
 ## How it is tested
 
