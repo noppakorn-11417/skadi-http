@@ -9,6 +9,7 @@
 //	next   until then there is nothing to do
 package skadi_due
 
+import "base:intrinsics"
 import "core:simd"
 
 Table :: struct {
@@ -72,8 +73,9 @@ take :: proc(t: ^Table, now: i64, out: []u32) -> []u32 #no_bounds_check {
 	here := (Times)(u16(k))
 	least := (Left)(i16(max(i16)))
 	for ; t.at < len(t.time); t.at += WIDE {
+		// Memory for numbers of 16 bits need not begin where a vector of 64 bytes could, and x86 does not forgive that.
 		block := (^Times)(&t.time[t.at])
-		left := left_of(block^, here)
+		left := left_of(intrinsics.unaligned_load(block), here)
 		if simd.reduce_min(left) <= 0 {
 			for i in t.at ..< t.at + WIDE {
 				if t.time[i] == NOTHING || i16(t.time[i] - u16(k)) > 0 { continue }
@@ -82,7 +84,7 @@ take :: proc(t: ^Table, now: i64, out: []u32) -> []u32 #no_bounds_check {
 				n += 1
 				t.time[i] = NOTHING
 			}
-			left = left_of(block^, here)
+			left = left_of(intrinsics.unaligned_load(block), here)
 		}
 		least = simd.min(least, left)
 	}
