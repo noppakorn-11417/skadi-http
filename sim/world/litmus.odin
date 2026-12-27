@@ -11,7 +11,7 @@ import "../script"
 // client that does anything by itself.
 answer :: proc(w: ^World, s: script.Script, by_ready := false) -> string {
 	delete(w.failure); w.failure = ""
-	w.now, w.order, w.wake_at, w.stopped_at, w.events, w.hash, w.late, w.late_at, w.over_at, w.calm = 1000, 0, max(i64), 0, 0, 0, 0, 1000, 0, false
+	w.sleeps, w.now, w.order, w.wake_at, w.stopped_at, w.events, w.hash, w.late, w.late_at, w.over_at, w.calm = 0, 1000, 0, max(i64), 0, 0, 0, 0, 1000, 0, false
 	clear(&w.c.taken); clear(&w.c.among)
 	clear(&w.heap); clear(&w.queue); clear(&w.ring); clear(&w.backlog)
 	clear(&w.flights)

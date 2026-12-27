@@ -55,6 +55,7 @@ World :: struct {
 	order:      u32,
 	heap:       [dynamic]Event,
 	wake_at:    i64,
+	sleeps:     i64,          // until then it does not run
 	late:       i64,          // how late the kernel may still be
 	late_at:    i64,
 	stopped_at: i64,
@@ -126,7 +127,7 @@ run :: proc(w: ^World, bug: core.Bug, scene: proc(w: ^World)) -> string {
 	context.temp_allocator = context.temp_allocator
 	delete(w.failure)
 	w.failure = ""
-	w.now, w.order, w.wake_at, w.stopped_at, w.events, w.hash, w.late, w.late_at, w.over_at, w.room_at, w.scarce_at, w.calm, w.stalled = 1000, 0, max(i64), 0, 0, 0, 0, 1000, 0, 0, max(i64), false, false
+	w.sleeps, w.now, w.order, w.wake_at, w.stopped_at, w.events, w.hash, w.late, w.late_at, w.over_at, w.room_at, w.scarce_at, w.calm, w.stalled = 0, 1000, 0, max(i64), 0, 0, 0, 0, 1000, 0, 0, max(i64), false, false
 	clear(&w.c.taken); clear(&w.c.among)
 	clear(&w.heap); clear(&w.queue); clear(&w.ring); clear(&w.backlog)
 	clear(&w.flights); clear(&w.works)
@@ -208,7 +209,8 @@ happen :: proc(w: ^World, e: Event) {
 		if chance(&w.c, w.f.stall) {
 			if w.telling { tell(w, "server  does not run for a while") }
 			w.stalled = true
-			wake(w, w.now + (17_000 if w.c.small else 1 + i64(pick(&w.c, 40_000))))
+			w.sleeps = w.now + (17_000 if w.c.small else 1 + i64(pick(&w.c, 40_000)))
+			wake(w, w.sleeps)
 			return
 		}
 		for n := w.f.per_call; n > 0 && len(w.works) > 0; n -= 1 {

@@ -133,9 +133,10 @@ socket_of :: proc(w: ^World, slot: u32) -> ^Socket {
 }
 
 wake :: proc(w: ^World, at: i64) {
-	if at >= w.wake_at { return }
-	w.wake_at = at
-	plan(w, at, .Wake, 0)
+	soonest := max(at, w.sleeps)          // whatever comes while it does not run, it hears later
+	if soonest >= w.wake_at { return }
+	w.wake_at = soonest
+	plan(w, soonest, .Wake, 0)
 }
 
 name_of :: proc(res: int) -> string {
