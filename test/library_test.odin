@@ -3,6 +3,7 @@ package test
 
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -208,4 +209,30 @@ a_port_that_is_almost_free :: proc(t: ^testing.T) {
 	finish(&s)
 	thread.join(goes)
 	thread.destroy(goes)
+}
+
+// A program may start a server and end it as often as it likes.
+@(test)
+nothing_is_left :: proc(t: ^testing.T) {
+	for engine in skadi.Engine {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&track)
+		context.allocator = mem.tracking_allocator(&track)
+		s: skadi.Server
+		if skadi.start(&s, {address = "127.0.0.1", port = -1, threads = 3, handler = handler, engine = engine}) == .No_Ring { continue }
+		H :: " HTTP/1.1\r\nHost: a\r\n"
+		expect(t, ask(t, &s, "GET /param?q=1" + H + "\r\n"), "200 OK", "[1]")
+		expect(t, ask(t, &s, "GET /static" + H + "\r\n"), "200 OK", string(PAGE))
+		expect(t, ask(t, &s, "POST /echo" + H + "transfer-encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"), "200 OK", "ab")
+		// Some are still there when it ends, one with half a request and one that has just come.
+		half, new_one := connect(t, &s), connect(t, &s)
+		net.send_tcp(half, transmute([]u8)string("POST /echo HTTP/1.1\r\nHost: a\r\ncontent-length: 9\r\n\r\nabc"))
+		time.sleep(5 * time.Millisecond)
+		skadi.stop(&s)
+		net.close(half); net.close(new_one)
+		skadi.wait(&s)
+		for _, x in track.allocation_map { testing.expectf(t, false, "%v: %d bytes are left, from %v", engine, x.size, x.location) }
+		for x in track.bad_free_array { testing.expectf(t, false, "%v: %v gives back what is not its own", engine, x.location) }
+	}
 }
