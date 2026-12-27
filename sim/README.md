@@ -22,7 +22,8 @@ $ ./sim.bin all 3                  # every small story with up to three changes
 | `world/` | The two pretended kernels, the network, the clients with the judge, the small stories, the app |
 | `run/` | The program above |
 | `mistakes.sh` | All mistakes that can be put in, one after the other. A new one gets a name in `Bug`, and one line where it does the wrong thing |
-| `litmus/`, `script/`, `answers*.txt` | The same small questions for the real kernels and the pretended ones. After a new kernel: `litmus 60 > new.txt`, then `sim.bin litmus new.txt` |
+| `ask.sh`, `litmus/`, `script/` | The same small questions for the kernel of this machine and for the pretended ones. Run it when there is a new kernel |
+| `answers*.txt` | What Linux 6.12 and macOS 26 have answered, for `./check` |
 | `cuts/`, `scalar/` | The parser, whole and in pieces, and next to a second one |
 | `bell/` | Every order in which two threads can use the bell between them |
 | `due/` | The table of times, next to one that does it the slow way |

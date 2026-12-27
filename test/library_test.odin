@@ -193,3 +193,19 @@ what_does_not_begin :: proc(t: ^testing.T) {
 	defer finish(&s)
 	testing.expect_value(t, skadi.start(&other, {handler = handler, address = "127.0.0.1", port = s.port}), skadi.Error.Cannot_Listen)
 }
+
+// When a server is killed, the kernel may need some milliseconds until its port is free, and whoever starts it again does so at once.
+@(test)
+a_port_that_is_almost_free :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()      // the one of the tests is for a single thread
+	before, err := net.listen_tcp({net.IP4_Loopback, 0})
+	testing.expect(t, err == nil)
+	at, _ := net.bound_endpoint(before)
+	goes := thread.create_and_start_with_poly_data(before, proc(before: net.TCP_Socket) { time.sleep(30 * time.Millisecond); net.close(before) })
+	s: skadi.Server
+	testing.expect_value(t, skadi.start(&s, {handler = handler, address = "127.0.0.1", port = at.port, threads = 1}), skadi.Error.None)
+	expect(t, ask(t, &s, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"), "200 OK", "hello")
+	finish(&s)
+	thread.join(goes)
+	thread.destroy(goes)
+}

@@ -320,6 +320,7 @@ main :: proc() {
 				}
 			}
 			unknown += missing
+			if real == 0 { unknown += 1; fmt.printfln("%s\n   the real one:      nobody asked it", s.name); continue }
 			if missing == 0 { fmt.printfln("%-28s the real one gives %d answer%s, the pretended one knows %s and %d more", s.name, real, "" if real == 1 else "s", "it" if real == 1 else "them", len(known) - real) }
 		}
 		fmt.printfln("%d answers of the real kernel are not known to the pretended one", unknown)

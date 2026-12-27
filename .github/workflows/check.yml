@@ -1,4 +1,4 @@
-# Every push runs ./check on Linux and on macOS. On Linux the library is also tried where io_uring is forbidden.
+# Every push runs ./check on Linux and on macOS, and asks their kernels whether the pretended ones are still like them.
 name: check
 
 on:
@@ -34,3 +34,5 @@ jobs:
           mkdir "$RUNNER_TEMP/odin" && tar -xzf odin.tar.gz -C "$RUNNER_TEMP/odin" --strip-components 1
           echo "ODIN=$RUNNER_TEMP/odin/odin" >>"$GITHUB_ENV"
       - run: uname -a && "$ODIN" version && ./check
+      - name: Ask the kernel of this machine
+        run: sim/ask.sh

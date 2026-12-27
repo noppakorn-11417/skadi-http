@@ -18,7 +18,7 @@ import loop "loop"
 Config :: struct {
 	handler:     Handler,
 	address:     string,            // "127.0.0.1" only hears this machine. Without one it hears everybody
-	port:        int,               // 8080
+	port:        int,               // 8080. With -1 the system chooses, and `port` of the server says what
 	threads:     int,               // one for each processor
 	connections: int,               // so many at once, in all: 4,096 for each thread
 	head_max:    int,               // the first line and the fields of a request, 16 KB. That is also the most there can be
@@ -50,7 +50,7 @@ Server :: struct {
 	config:   Config,
 	threads:  []Thread,
 	listener: net.TCP_Socket,
-	port:     int,                  // the one that it has. With 0 in `start_on` the system chooses
+	port:     int,                  // the one that it has, also when the system chose it
 	stopping: bool,
 	names:    head.Names,
 	tables:   head.Tables,
@@ -101,7 +101,7 @@ serve :: proc(config: Config) -> Error {
 	return nil
 }
 
-// start begins, and comes back when the server listens. Port 0 is 8080 here too. For any free port take -1, and look at `port`.
+// start begins, and comes back when the server listens.
 //
 // The server takes its memory from the context.allocator that is there now, and does so on several threads. So it has to be one that
 // stands that, as the usual one of a program does. The logger and the user_ptr of this context are those of the handler as well.
@@ -137,11 +137,16 @@ start :: proc(s: ^Server, config: Config) -> Error {
 
 	at := net.Endpoint{address, 0 if any_port else c.port}
 	err: net.Network_Error
-	s.listener, err = net.listen_tcp(at, 1024)
-	if err != nil && c.address == "" {
-		// A system without IPv6.
-		at.address = net.IP4_Any
+	for _ in 0 ..< 20 {
 		s.listener, err = net.listen_tcp(at, 1024)
+		if err != nil && !taken(err) && c.address == "" {
+			// A system without IPv6.
+			at.address = net.IP4_Any
+			s.listener, err = net.listen_tcp(at, 1024)
+		}
+		if !taken(err) { break }
+		// The port of a server that was killed stays taken for some milliseconds, because the kernel takes its ring down later.
+		time.sleep(10 * time.Millisecond)
 	}
 	if err != nil { return .Cannot_Listen }
 	if bound, e := net.bound_endpoint(s.listener); e == nil { s.port = bound.port }
@@ -164,6 +169,9 @@ start :: proc(s: ^Server, config: Config) -> Error {
 	if !good { stop(s); wait(s); return .No_Memory }
 	return nil
 }
+
+@(private)
+taken :: proc(err: net.Network_Error) -> bool { return err == net.Bind_Error.Address_In_Use || err == net.Listen_Error.Address_In_Use }
 
 // has_ring tries io_uring on a thread that is gone afterwards. A thread that has had a ring gets work from the kernel even after the ring
 // is closed, and that interrupts whatever it waits for next. The one that calls `start` belongs to somebody else.

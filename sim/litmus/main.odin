@@ -19,7 +19,6 @@ import loop "../../loop"
 import "../script"
 
 BUFFERS, SIZE, STRIDE :: 4, 64, 64
-PORT :: 39181
 LONG, SHORT: i64 = 1500, 400
 
 l: loop.Loop
@@ -27,6 +26,7 @@ by_ready: bool
 fewer := 1
 pool: [BUFFERS * STRIDE]u8
 listener: i32
+port:     u16       // of the listener
 
 came_in: [dynamic]i32     // who was accepted
 left_over: [64]io.Completion
@@ -34,11 +34,13 @@ data: [1 << 20]u8         // what is sent. It does not matter what it is
 
 ask :: proc(op: io.Op) { loop.ask(&l, op) }
 
-listen :: proc(port: int) -> i32 {
-	s, err := net.listen_tcp({net.IP4_Loopback, port})
-	fmt.assertf(err == nil, "nobody can listen on %d: %v", port, err)
+// The kernel chooses the port. One that we choose could belong to a client by then: Linux takes theirs from 32768 to 60999.
+listen :: proc() -> (fd: i32, port: u16) {
+	s, err := net.listen_tcp({net.IP4_Loopback, 0})
+	fmt.assertf(err == nil, "nobody can listen: %v", err)
 	net.set_blocking(s, !by_ready)
-	return i32(s)
+	at, _ := net.bound_endpoint(s)
+	return i32(s), u16(at.port)
 }
 
 // quiet waits until nothing has come for a while, and writes down what came.
@@ -80,7 +82,7 @@ at_the_door :: proc(s: script.Script) -> string {
 	line := strings.builder_make()
 	limit: posix.rlimit
 	posix.getrlimit(.NOFILE, &limit)
-	door := listen(PORT + 1)
+	door, at := listen()
 	clients: [2]posix.FD
 	for &x in clients { x = client_make(false) }
 	came, given := 0, 0
@@ -93,7 +95,7 @@ at_the_door :: proc(s: script.Script) -> string {
 			if v.kind == .Recv { op.fd = came_in[len(came_in) - 1] }
 			if v.target != .None { op.target = {kind = v.target, slot = v.of} }
 			ask(op)
-		case script.Come:  connect(clients[came], PORT + 1); came += 1
+		case script.Come:  connect(clients[came], at); came += 1
 		case script.Write: send(clients[came - 1], v.size)
 		case script.Break: gone(clients[came - 1]); clients[came - 1] = -1
 		case script.Room:
@@ -123,7 +125,7 @@ one :: proc(s: script.Script) -> string {
 	if s.door { return at_the_door(s) }
 	line := strings.builder_make()
 	client := client_make(s.small)
-	connect(client, PORT)
+	connect(client, port)
 	server: i32
 	for {
 		server = i32(posix.accept(posix.FD(listener), nil, nil))
@@ -191,7 +193,7 @@ main :: proc() {
 	if len(os.args) > 1 { times, _ = strconv.parse_int(os.args[1]) }
 	by_ready = ODIN_OS != .Linux || len(os.args) > 2 && os.args[2] == "ready"
 	if len(os.args) > 3 { n, _ := strconv.parse_int(os.args[3]); LONG *= i64(n); SHORT *= i64(n); fewer = n }
-	listener = listen(PORT)
+	listener, port = listen()
 	assert(loop.start(&l, by_ready, false, pool[:], SIZE, STRIDE), "this kernel cannot do that")
 	for s in script.ALL {
 		seen: map[string]int
