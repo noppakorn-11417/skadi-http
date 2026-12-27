@@ -353,14 +353,15 @@ run_flight :: proc(w: ^World, i: int) {
 			// With dense buffers it stays the first one until it is full.
 			full := !w.f.dense || from + n == w.config.buffer_size
 			if full { ordered_remove(&w.ring, 0) }
-			if w.f.dense { io.filled(&w.pieces[id], n, full) }
+			// Where it lies is said by the same count that the real ring uses.
+			said := io.filled(&w.pieces[id], n, full) if w.f.dense else 0
 			w.owner[id] = .Queue
 			copy(core.buffer_of(&w.server, id)[from:], w.clients[s.client].wire[s.read:][:n])
 			s.read += n
 			// There is room again for what the client wants to send.
 			look(w, s.client)
-			if chance(&w.c, w.f.end_recv) { post(w, op.user, n, {.Buffer}, id, u32(from)); retire(w, f); return }
-			post(w, op.user, n, {.Buffer, .More}, id, u32(from))
+			if chance(&w.c, w.f.end_recv) { post(w, op.user, n, {.Buffer}, id, said); retire(w, f); return }
+			post(w, op.user, n, {.Buffer, .More}, id, said)
 			// What happened together with the data can be lost: when that was all of it, nobody looks again. The real one does so with a
 			// reset, and with a shutdown behind a reset.
 			if s.arrived == s.read && (s.reset || s.stopped) && !s.ended && chance(&w.c, w.f.deaf) { s.deaf = true }
