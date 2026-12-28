@@ -6,6 +6,7 @@
 // happened. So nothing depends on having noticed an event at the right moment.
 package skadi_core
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:strconv"
 import due "../due"
@@ -552,27 +553,36 @@ say :: proc(s: ^Server, c: ^Conn, r: ^Response) {
 	none := r.status == 204 || r.status == 304     // these never have a body, and do not say how long it would be
 	if r.status == 205 { size, r.body, r.fill = 0, nil, nil }
 	to := answers(s, c)
-	small := r.fill == nil && !none && !c.headless
-	if !room(s, c, to, 200 + len(r.type) + len(r.extra) + (size if small else 0)) { return }
-	line: [128]u8
-	n := copy(line[:], "HTTP/1.1 ")
-	n += len(strconv.write_uint(line[n:], u64(r.status), 10))
-	n += copy(line[n:], " ")
-	n += copy(line[n:], h1.reason(r.status))
-	n += copy(line[n:], "\r\n")
-	append(to, ..line[:n])
-	if !none {
-		n = copy(line[:], "content-length: ")
-		n += len(strconv.write_uint(line[n:], u64(size), 10))
-		n += copy(line[n:], "\r\n")
-		append(to, ..line[:n])
-		if len(r.type) > 0 && one_line(r.type) { append(to, "content-type: "); append(to, r.type); append(to, "\r\n") }
+	small := r.fill == nil && !none && !c.headless       // its body goes behind the head, into the same memory
+	if !room(s, c, to, 200 + len(r.type) + len(r.extra) + len(s.date) + (size if small else 0)) { return }
+	// There is room for all of it, so it is written where it belongs, and the length is set once at the end.
+	at := len(to)
+	non_zero_resize(to, cap(to))
+	p := raw_data(to^)
+	text :: #force_inline proc "contextless" (p: [^]u8, at: ^int, x: string) {
+		intrinsics.mem_copy_non_overlapping(&p[at^], raw_data(x), len(x))
+		at^ += len(x)
 	}
-	if len(s.date) > 0 { append(to, "date: "); append(to, s.date); append(to, "\r\n") }
-	append(to, ..r.extra[:])
-	append(to, "connection: close\r\n\r\n" if c.last else "\r\n")
+	if r.status == 200 { text(p, &at, "HTTP/1.1 200 OK\r\n") } else {
+		text(p, &at, "HTTP/1.1 ")
+		at += len(strconv.write_uint(p[at:][:20], u64(r.status), 10))
+		text(p, &at, " ")
+		text(p, &at, h1.reason(r.status))
+		text(p, &at, "\r\n")
+	}
+	if !none {
+		text(p, &at, "content-length: ")
+		at += len(strconv.write_uint(p[at:][:20], u64(size), 10))
+		text(p, &at, "\r\n")
+		if len(r.type) > 0 && one_line(r.type) { text(p, &at, "content-type: "); text(p, &at, r.type); text(p, &at, "\r\n") }
+	}
+	if len(s.date) > 0 { text(p, &at, "date: "); text(p, &at, s.date); text(p, &at, "\r\n") }
+	if len(r.extra) > 0 { text(p, &at, string(r.extra[:])) }
+	text(p, &at, "connection: close\r\n\r\n" if c.last else "\r\n")
+	if small && size > 0 { text(p, &at, string(r.body)) }
+	non_zero_resize(to, at)
 	if none || c.headless && !planted(s, .Body_For_Head) { return }
-	if r.fill != nil { c.big, c.still = {r.fill, r.from, 0, size}, r.still && size >= s.direct_min } else { put(s, c, to, r.body) }
+	if r.fill != nil { c.big, c.still = {r.fill, r.from, 0, size}, r.still && size >= s.direct_min } else if !small { put(s, c, to, r.body) }
 }
 
 // advance does what a connection needs next. It may be called at any time.
