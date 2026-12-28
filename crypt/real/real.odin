@@ -15,12 +15,8 @@ import kem "core:crypto/_mlkem"
 import our_kem "../mlkem"
 import "../kinds"
 import "../p256"
+import "../watched"
 import "../x25519"
-
-// -define:SKADI_WATCHED=true tells somebody of every secret, for ../../test/traces, which looks where they are left behind.
-WATCHED :: #config(SKADI_WATCHED, false)
-watch: proc(b: []u8, what: string)
-@(private) told :: #force_inline proc(b: []u8, what: string) { when WATCHED { if watch != nil { watch(b, what) } } }
 
 @(private)
 algorithm :: proc(s: kinds.Suite) -> hash.Algorithm { return .SHA384 if s == .AES_256 else .SHA256 }
@@ -31,12 +27,12 @@ script_add   :: proc(s: ^Script, b: []u8) { hash.update(&s.ctx, b) }
 script_now   :: proc(s: ^Script, dst: []u8) { hash.final(&s.ctx, dst, true) }
 
 digest  :: proc(suite: kinds.Suite, b, dst: []u8) { hash.hash_bytes_to_buffer(algorithm(suite), b, dst) }
-extract :: proc(suite: kinds.Suite, salt, ikm, dst: []u8) { hkdf.extract(algorithm(suite), salt, ikm, dst); told(dst, "extract") }
-expand  :: proc(suite: kinds.Suite, prk, info, dst: []u8) { hkdf.expand(algorithm(suite), prk, info, dst); told(dst, string(info)) }
+extract :: proc(suite: kinds.Suite, salt, ikm, dst: []u8) { hkdf.extract(algorithm(suite), salt, ikm, dst); watched.told(dst, "extract") }
+expand  :: proc(suite: kinds.Suite, prk, info, dst: []u8) { hkdf.expand(algorithm(suite), prk, info, dst); watched.told(dst, string(info)) }
 mac     :: proc(suite: kinds.Suite, key, msg, dst: []u8) { hmac.sum(algorithm(suite), dst, msg, key) }
 
 random :: proc(r: kinds.Random, b: []u8) { if r.fill != nil { r.fill(r.data, b) } else { crypto.rand_bytes(b) } }
-same   :: proc(a, b: []u8) -> bool { return len(a) == len(b) && crypto.compare_constant_time(a, b) == 1 }
+same   :: proc(a, b: []u8) -> bool { return len(a) == len(b) && watched.is_right(crypto.compare_constant_time(a, b) == 1) }
 wipe   :: proc(p: rawptr, n: int) { crypto.zero_explicit(p, n) }
 
 // burn fills the stack below with zeros. Many procedures of cryptography leave a key behind there, and a compiler puts one there when it runs out
@@ -50,27 +46,27 @@ agree :: proc(g: kinds.Group, theirs: []u8, r: kinds.Random, share, secret: []u8
 	theirs, share, secret := theirs, share, secret
 	b: [32]u8 = ---
 	defer wipe(&b, size_of(b))
+	defer watched.known(share)                // it goes to the other side as it is
 	switch g {
 	case .None:
 	case .P256:
 		// All but one in 2^32 of such numbers are a key.
-		for { random(r, b[:]); if p256.is_key(&b) { break } }
-		told(b[:], "the secret half of our key")
-		defer told(secret[:32], "what P-256 gives")
+		for { random(r, b[:]); watched.told(b[:], "the secret half of our key"); if watched.is_right(p256.is_key(&b)) { break } }
+		defer watched.told(secret[:32], "what P-256 gives")
 		p256.key((^[65]u8)(raw_data(share)), &b)
 		return n, 32, p256.agree((^[32]u8)(raw_data(secret)), &b, theirs)
 	case .X25519MLKEM768:
 		random(r, b[:])
-		told(b[:], "the random bytes of ML-KEM")
+		watched.told(b[:], "the random bytes of ML-KEM")
 		if !encapsulate(theirs[:1184], &b, share[:1088], secret[:32]) { return }
-		told(secret[:32], "what ML-KEM gives")
+		watched.told(secret[:32], "what ML-KEM gives")
 		theirs, share, secret, m = theirs[1184:], share[1088:], secret[32:], 32
 		fallthrough
 	case .X25519:
 		random(r, b[:])
-		told(b[:], "the secret half of our key")
-		defer told(secret[:32], "what X25519 gives")
-		return n, m + 32, x25519.both((^[32]u8)(raw_data(share)), (^[32]u8)(raw_data(secret)), &b, (^[32]u8)(raw_data(theirs)))
+		watched.told(b[:], "the secret half of our key")
+		defer watched.told(secret[:32], "what X25519 gives")
+		return n, m + 32, watched.is_right(x25519.both((^[32]u8)(raw_data(share)), (^[32]u8)(raw_data(secret)), &b, (^[32]u8)(raw_data(theirs))))
 	}
 	return
 }

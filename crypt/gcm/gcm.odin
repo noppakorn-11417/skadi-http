@@ -12,6 +12,7 @@ package skadi_gcm
 import "base:intrinsics"
 import "core:crypto"
 import "core:simd"
+import "../watched"
 
 V :: simd.u8x16
 W :: simd.u64x2
@@ -174,6 +175,6 @@ seal :: proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, text: []u8, tag
 open :: proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, text: []u8, tag: ^[16]u8) -> bool {
 	is := transmute([16]u8)run(k, nonce, more, text, .Open)
 	diff := transmute(W)(transmute(V)is ~ transmute(V)tag^)
-	if simd.extract(diff, 0) | simd.extract(diff, 1) != 0 { crypto.zero_explicit(raw_data(text), len(text)); return false }
+	if !watched.is_right(simd.extract(diff, 0) | simd.extract(diff, 1) == 0) { crypto.zero_explicit(raw_data(text), len(text)); return false }
 	return true
 }

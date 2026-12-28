@@ -75,7 +75,7 @@ with_nss() {
   done; done
 }
 
-with_go()     { command -v go > "$work/a" && (cd go && limit 100 go run . "$work" $port "$side" 2>&1); }
+with_go()     { command -v go > "$work/a" && (cd go && GODEBUG=tlsmlkem=1 limit 100 go run . "$work" $port "$side" 2>&1); }
 with_node()   { command -v node > "$work/b" && limit 30 node node.js "$work" $port 2>&1; }
 with_java()   { command -v java > "$work/c" && java -version 2> "$work/c" && limit 60 java Client.java "$work" $port 2>&1; }
 with_python() { command -v python3 > "$work/d" && limit 30 python3 client.py "$work" $port "$side" 2>&1; }

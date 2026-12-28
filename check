@@ -20,6 +20,8 @@ library()    { tests test "" tests; }
 cryptography() { tests test/crypt -o:speed crypt; }
 tls()        { tests test/tls -o:speed tls; }
 rules()      { $ODIN build test/rules -vet -o:speed -define:SKADI_PRETENDED=true -out:"$out/rules" && "$out/rules"; }
+secrets()    { ODIN=$ODIN test/secrets/run.sh; }
+steps()      { $ODIN build test/steps -vet -o:speed -out:"$out/steps" && "$out/steps"; }
 traces()     { $ODIN build test/traces -vet -o:speed -define:SKADI_WATCHED=true -out:"$out/traces" && "$out/traces"; }
 cuts()       { $ODIN build sim/cuts -vet -o:speed -define:COUNT=true -define:SKADI_SIM=true -out:"$out/cuts" && "$out/cuts" 1 5; }
 times()      { $ODIN build sim/due -vet -o:speed -out:"$out/due" && "$out/due"; }
@@ -41,4 +43,5 @@ if [ -x "$out/sim" ]; then
   together stories
   [ "$1" = quick ] || together mistakes
 fi
+[ "$(uname)" = Linux ] && together secrets steps
 [ ! -e "$out/bad" ] && echo "everything is right, after $((SECONDS - start)) s" || { echo "something is wrong"; exit 1; }

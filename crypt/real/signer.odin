@@ -7,6 +7,7 @@ import "core:crypto/rsa"
 import "core:crypto/x509"
 import secec "core:crypto/_weierstrass"
 import "../kinds"
+import "../watched"
 import "../pem"
 import "../p256"
 
@@ -99,9 +100,11 @@ sign :: proc(k: ^Signer, proof: []u8, r: kinds.Random, signature: []u8) -> (n: i
 	case .None: return
 	case .RSA_PSS:
 		n = rsa.private_key_size(&k.rsa)
+		defer watched.known(signature[:n])
 		return n, rsa.sign_pss(&k.rsa, .SHA256, 32, proof, signature[:n])
 	case .ED25519:
 		ed25519.sign(&k.ed, proof, signature[:64])
+		watched.known(signature[:64])
 		return 64, true
 	case .ECDSA_P384:
 		size = 48
@@ -111,10 +114,11 @@ sign :: proc(k: ^Signer, proof: []u8, r: kinds.Random, signature: []u8) -> (n: i
 		hashed: [32]u8
 		hash.hash_bytes_to_buffer(.SHA256, proof, hashed[:])
 		chance: [48]u8 = ---
-		for { random(r, chance[:]); told(chance[:], "the random number of a signature"); if p256.sign(&key, hashed[:], &chance, (^[64]u8)(&raw)) { break } }
+		for { random(r, chance[:]); watched.told(chance[:], "the random number of a signature"); if watched.is_right(p256.sign(&key, hashed[:], &chance, (^[64]u8)(&raw))) { break } }
 		wipe(&chance, size_of(chance))
 		secec.sc_clear(&key)
 	}
+	watched.known(raw[:])
 	// Two numbers, each without zeros in front, but with one when its highest bit is set. Together they stay below 128 bytes.
 	n = 2
 	for half in 0 ..< 2 {

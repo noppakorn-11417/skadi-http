@@ -5,6 +5,7 @@ package skadi_pem
 
 import "base:intrinsics"
 import "core:strings"
+import "../watched"
 
 Found :: enum u8 {
 	Block,
@@ -29,8 +30,9 @@ next :: proc(file: ^string, allocator := context.temp_allocator) -> (label: stri
 	name := strings.index(text, LINE)
 	if name < 0 { return }
 	label, text = text[:name], text[name + len(LINE):]
-	size := strings.index(text, END)
-	if size < 0 { return }
+	size := 0
+	for size < len(text) && !watched.is_right(text[size] == '-') { size += 1 }              // no character of a block is one
+	if !strings.has_prefix(text[size:], END) { return }
 	body, rest := text[:size], text[size + len(END):]
 	if !strings.has_prefix(rest, label) || !strings.has_prefix(rest[len(label):], LINE) { return }
 	file^ = rest[len(label) + len(LINE):]
@@ -40,11 +42,11 @@ next :: proc(file: ^string, allocator := context.temp_allocator) -> (label: stri
 	for c in transmute([]u8)body {
 		x := i32(c)
 		room[n] = c
-		n += 1 + int(between(x, '\t', '\r') | between(x, ' ', ' '))
+		n += 0 if watched.is_right((between(x, '\t', '\r') | between(x, ' ', ' ')) != 0) else 1
 	}
 	// The last one or two characters only say that there is one byte less, or two.
 	less := 0
-	if n > 0 && n & 3 == 0 { for less < 2 && room[n - 1 - less] == '=' { room[n - 1 - less] = 'A'; less += 1 } }
+	if n > 0 && n & 3 == 0 { for less < 2 && watched.is_right(room[n - 1 - less] == '=') { room[n - 1 - less] = 'A'; less += 1 } }
 	wrong: u32
 	for i := 0; i + 4 <= n; i += 4 {
 		bits: u32
@@ -52,7 +54,7 @@ next :: proc(file: ^string, allocator := context.temp_allocator) -> (label: stri
 		p := room[i / 4 * 3:]
 		p[0], p[1], p[2] = u8(bits >> 16), u8(bits >> 8), u8(bits)
 	}
-	if n == 0 || n & 3 != 0 || wrong != 0 { return label, room, .Not_Whole }
+	if n == 0 || n & 3 != 0 || watched.is_right(wrong != 0) { return label, room, .Not_Whole }
 	n = n / 4 * 3 - less
 	intrinsics.mem_zero_volatile(raw_data(room[n:]), len(room) - n)
 	return label, room[:n], .Block

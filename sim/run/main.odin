@@ -61,8 +61,11 @@ from_list :: proc(w: ^world.World, list: []u32, bug: Mistake, small := false) ->
 hunting := RIGHT
 began: time.Tick
 @(thread_local) seed_now: u64
+somebody_has: bool
 crashed :: proc "c" (sig: i32) {
 	context = runtime.default_context()
+	// Two threads can crash at the same time, and one of them says so.
+	if sync.atomic_exchange(&somebody_has, true) { for { time.sleep(time.Second) } }
 	fmt.printfln("%-30v %10d %9.1f   seed %d: the server crashes, signal %d", hunting.name, seed_now, time.duration_milliseconds(time.tick_since(began)), seed_now, sig)
 	os.exit(1 if is_right(hunting) else 0)
 }

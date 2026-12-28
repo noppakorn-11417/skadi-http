@@ -6,11 +6,12 @@
 package traces
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "../../buf"
 import "../../crypt"
-import "../../crypt/real"
+import "../../crypt/watched"
 import "../../tls"
 import "../../tls13"
 import "../papers"
@@ -46,8 +47,10 @@ look :: #force_no_inline proc(what: string) -> (found: int) {
 // forget leaves something there on purpose, to see that it is found.
 forget :: #force_no_inline proc(x: u64) { deep: [500]u64 = ---; for i in 0 ..< len(deep) { intrinsics.volatile_store(&deep[i], x if i == 250 else 1) } }
 
+tell :: proc(whom: proc "contextless" (b: []u8, what: string)) { when watched.ON { watched.secret = whom } }
+
 main :: proc() {
-	when !real.WATCHED { fmt.eprintln("this needs -define:SKADI_WATCHED=true"); os.exit(2) }
+	when !watched.ON { fmt.eprintln("this needs -define:SKADI_WATCHED=true"); os.exit(2) }
 	names[0x1234567812345678] = "one that was forgotten on purpose"
 	overwrite()
 	forget(0x1234567812345678)
@@ -64,11 +67,12 @@ main :: proc() {
 		for again in 0 ..< 3 {
 			// The first round is only there to get a ticket, the second one writes down, and the third one looks.
 			if again == 0 && !ticket { continue }
-			real.watch = nil
-			if again == 1 { real.watch = proc(b: []u8, what: string) {
+			tell(nil)
+			if again == 1 { tell(proc "contextless" (b: []u8, what: string) {
+				context = runtime.default_context()
 				if len(what) > 11 && what[9:11] == "iv" { return }       // that is no secret
 				for i := 0; i + 8 <= len(b); i += 8 { names[intrinsics.unaligned_load((^u64)(&b[i]))] = fmt.aprintf("%q", what) }
-			} }
+			}) }
 			seed = 1
 			ours, theirs: tls13.Config
 			tls13.config_default(&ours); tls13.config_default(&theirs)

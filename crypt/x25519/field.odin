@@ -21,7 +21,8 @@ fold :: #force_inline proc "contextless" (r0, r1, r2, r3, r4, r5, r6, r7: u64) -
 	return {a + (38 & (0 - k)), b, c, d}
 }
 
-// These stand wherever they are needed. With a sanitizer they are calls, because it looks at every word, and the compiler would need gigabytes for it.
+// In a program that is delivered these stand wherever they are needed. Without optimization they are calls, and then the program is built in a tenth of
+// the time. With a sanitizer too: it looks at every word, and the compiler would need gigabytes for it.
 when ODIN_SANITIZER_FLAGS == {} && ODIN_OPTIMIZATION_MODE >= .Size {
 	mul :: mul_here
 	sqr :: sqr_here

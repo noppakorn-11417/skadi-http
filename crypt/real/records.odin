@@ -4,6 +4,7 @@ import "core:crypto/aead"
 import "core:crypto/chacha20poly1305"
 import "../gcm"
 import "../kinds"
+import "../watched"
 
 // Key is for the records of one direction, with everything that can be worked out from it once.
 Key :: struct {
@@ -37,6 +38,7 @@ seal :: proc(k: ^Key, iv: ^[12]u8, more, text, tag: []u8) {
 
 @(require_results)
 open :: proc(k: ^Key, iv: ^[12]u8, more, text, tag: []u8) -> (ok: bool) {
+	defer watched.known(text)              // TLS has to look at what was in a record
 	switch k.how {
 	case .None:
 	case .GCM:     return gcm.open(&k.gcm, iv, more, text, (^[16]u8)(raw_data(tag)))

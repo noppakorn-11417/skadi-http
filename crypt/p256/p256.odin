@@ -43,7 +43,8 @@ step :: #force_inline proc "contextless" (t0, t1, t2, t3, t4: u64) -> (u64, u64,
 	return a, b, d, e, c
 }
 
-// These stand wherever they are needed. With a sanitizer they are calls, because it looks at every word, and the compiler would need gigabytes for it.
+// In a program that is delivered these stand wherever they are needed. Without optimization they are calls, and then the program is built in a tenth of
+// the time. With a sanitizer too: it looks at every word, and the compiler would need gigabytes for it.
 when ODIN_SANITIZER_FLAGS == {} && ODIN_OPTIMIZATION_MODE >= .Size {
 	mul    :: mul_here
 	square :: square_here
