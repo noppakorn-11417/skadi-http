@@ -20,6 +20,7 @@ library()    { tests test "" tests; }
 cryptography() { tests test/crypt -o:speed crypt; }
 tls()        { tests test/tls -o:speed tls; }
 rules()      { $ODIN build test/rules -vet -o:speed -define:SKADI_PRETENDED=true -out:"$out/rules" && "$out/rules"; }
+traces()     { $ODIN build test/traces -vet -o:speed -define:SKADI_WATCHED=true -out:"$out/traces" && "$out/traces"; }
 cuts()       { $ODIN build sim/cuts -vet -o:speed -define:COUNT=true -define:SKADI_SIM=true -out:"$out/cuts" && "$out/cuts" 1 5; }
 times()      { $ODIN build sim/due -vet -o:speed -out:"$out/due" && "$out/due"; }
 bell()       { $ODIN build sim/bell -vet -o:speed -out:"$out/bell" && "$out/bell" && echo "nothing is lost in any order, and without one of its fences something is"; }
@@ -32,7 +33,7 @@ epoll()      { "$out/sim" litmus sim/answers-epoll.txt ready; }
 kqueue()     { "$out/sim" litmus sim/answers-kqueue.txt ready; }
 mistakes()   { sim/mistakes.sh "$out/sim" 20; }
 
-together compiles cuts times bell simulation cryptography rules tls
+together compiles cuts times bell simulation cryptography rules tls traces
 together library                                   # it looks at the clock, so nothing else runs meanwhile
 if [ -x "$out/sim" ]; then
   together again io_uring epoll kqueue

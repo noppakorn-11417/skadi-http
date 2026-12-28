@@ -290,7 +290,8 @@ with_openssl_as_the_client :: proc(t: ^testing.T) {
 		}
 		drop(good(t, b, "no protocol in common, but one that is", {protocols = "\x01x\x08http/1.1"}))
 		g := talk(b.side, b.here, b.all, {protocols = "\x02h2"}, ours)
-		testing.expectf(t, g.bad != "" && strings.contains(g.bad, "no application protocol"), "nothing to talk about: %s", g.bad)
+		// OpenSSL 3.0 has no words for it yet, only its number.
+		testing.expectf(t, strings.contains(g.bad, "no application protocol") || strings.contains(g.bad, "reason(1120)"), "nothing to talk about: %s", g.bad)
 		// Data that comes too early, with a ticket of somebody else.
 		if ours {
 			other := from_somebody_else(all[0])

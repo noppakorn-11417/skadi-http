@@ -41,7 +41,7 @@ wipe   :: proc(p: rawptr, n: int) { crypto.zero_explicit(p, n) }
 
 // burn fills the stack below with zeros. Many procedures of cryptography leave a key behind there, and a compiler puts one there when it runs out
 // of registers, which no procedure can prevent. ../../test/traces shows where.
-burn :: #force_no_inline proc() { below: [20 << 10]u8 = ---; crypto.zero_explicit(&below, size_of(below)) }
+burn :: #force_no_inline proc() { below: [32 << 10]u8 = ---; crypto.zero_explicit(&below, size_of(below)) }
 
 // agree is the server's part: a key of its own, and the secret that both have then.
 agree :: proc(g: kinds.Group, theirs: []u8, r: kinds.Random, share, secret: []u8) -> (n, m: int, ok: bool) {
