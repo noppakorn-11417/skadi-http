@@ -455,7 +455,7 @@ put_out :: proc(w: ^World, sock, slot: int, data: []u8, fresh := true) -> (res: 
 	if s.shut { return io.PIPE, false }
 	room := w.f.send_buffer - (len(s.stream) - s.delivered)
 	if room <= 0 || !fresh && !has_room(w, s) { return 0, true }
-	if !is_live(&w.memory, data) { fail(w, "the kernel sends from memory that was given back"); return 0, true }
+	if !is_live(&w.memory, data) && !stays(data) { fail(w, "the kernel sends from memory that was given back"); return 0, true }
 	n := some(w, min(room, len(data)), w.f.short)
 	if s.delivered == len(s.stream) { w.clients[s.client].moved_at = w.now }
 	append(&s.stream, ..data[:n])

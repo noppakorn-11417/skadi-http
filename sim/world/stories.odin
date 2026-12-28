@@ -24,6 +24,7 @@ small_story :: proc(w: ^World, number: int) {
 		slots = 2, buffers = 2, buffer_size = 64, head_max = 160, body_max = 200, extra_max = 100, memo = 1, in_max = 64, out_max = 64,
 		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, knock_us = 5_000, tick = 9,
 	}
+	w.config.direct_min = 1 if kernel & 1 == 1 else 1 << 30      // half of the kernels send a body that stays from where it lies
 	now, wait, big, echo :: Want_Kind.Now, Want_Kind.Wait, Want_Kind.Big, Want_Kind.Echo
 	switch which {
 	case 0: // one request

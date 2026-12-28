@@ -84,6 +84,8 @@ Bug :: enum {
 	Nobody_Told_That_Places_Are_Few,  // the same when three of four places are taken
 	Stop_Without_A_Limit,             // the server ends, and somebody takes a byte now and then
 	Shut_Once,                        // a receive may miss that nothing more comes, and then it waits for ever
+	Head_Behind_The_Body,             // a long body that stays goes out, and its head has not been sent yet
+	Short_Body_Taken_For_Whole,       // the same send takes fewer bytes than it got
 	// Not here, but in ../ready, which stands between the server and epoll or kqueue. The names are the same there.
 	Short_Read_Hides_The_End,
 	Heard_By_Nobody,
@@ -120,6 +122,7 @@ Response :: struct {
 	fill:   Fill,
 	from:   rawptr,
 	late:   bool,           // nobody answers now, see `later`
+	still:  bool,           // the body of `fill` lies at `from`, and stays there
 	ticket: Ticket,
 }
 
@@ -143,6 +146,7 @@ Config :: struct {
 	linger_us:   i64,     // after the last answer
 	knock_us:    i64,     // when places are scarce: after so much silence the kernel is asked whether a client is still there
 	stop_us:     i64,     // so long after the stop everybody goes, whatever he waits for. 0: each has only his own limits
+	direct_min:  int,     // a body that stays is sent from where it lies when it is at least this long. 0: 16 KB
 	tick:        uint,    // every limit is good to 1 << tick microseconds
 	bug:         Bug,
 }
@@ -163,6 +167,8 @@ Conn :: struct {
 	waiting: bool,               // the answer comes later
 	stale:   bool,               // more was sent since the kernel was asked what is not taken, so its answer says nothing any more
 	headless: bool,              // only the head of the answer is wanted
+	still:   bool,               // the long body lies where it is, and is sent from there
+	direct:  bool,               // the send that is on its way is from there
 	turn:    u32,                // so many answers have come later
 	big:     struct { fill: Fill, from: rawptr, at, left: int },
 	reader:  h1.Reader,          // a request that is not whole
@@ -218,6 +224,7 @@ Server :: struct {
 
 make_server :: proc(s: ^Server, config: Config, listener: i32, memory: runtime.Allocator, names: ^head.Names, tables: head.Tables) {
 	s^ = {config = config, listener = listener, memory = memory}
+	if s.direct_min <= 0 { s.direct_min = 16 << 10 }       // a send costs more than copying a short body
 	make_scratch(&s.scratch, 64 << 10, context.allocator)
 	h1.make_common(&s.http, names, tables, make([]h1.Memo, s.memo), s.head_max, s.body_max, s.extra_max)
 	if s.bug >= .Head_Limit_By_The_Cut { s.http.bug = h1.Bug(int(s.bug) - int(Bug.Head_Limit_By_The_Cut) + 1) }
@@ -381,6 +388,16 @@ completed :: proc(s: ^Server, c: ^Conn, done: io.Completion) {
 		}
 	case .Send:
 		when PLANTED { if c.pair > 0 { c.pair -= 1 } else { c.flying -= {.Send} } } else { c.flying -= {.Send} }
+		if c.direct {
+			c.direct = false
+			if done.res > 0 {
+				n := int(done.res) if !planted(s, .Short_Body_Taken_For_Whole) else c.big.left
+				c.big.at += n
+				c.big.left -= n
+				c.moved, c.quiet = s.now, s.now
+			} else if done.res != io.INTERRUPTED || planted(s, .Interrupted_Is_Dead) { c.dead = true }
+			break
+		}
 		if done.res > 0 {
 			c.sent += int(done.res) if !planted(s, .Short_Send_Taken_For_Whole) else len(c.out) - c.sent
 			c.moved, c.quiet = s.now, s.now
@@ -555,7 +572,7 @@ say :: proc(s: ^Server, c: ^Conn, r: ^Response) {
 	append(to, ..r.extra[:])
 	append(to, "connection: close\r\n\r\n" if c.last else "\r\n")
 	if none || c.headless && !planted(s, .Body_For_Head) { return }
-	if r.fill != nil { c.big = {r.fill, r.from, 0, size} } else { put(s, c, to, r.body) }
+	if r.fill != nil { c.big, c.still = {r.fill, r.from, 0, size}, r.still && size >= s.direct_min } else { put(s, c, to, r.body) }
 }
 
 // advance does what a connection needs next. It may be called at any time.
@@ -618,7 +635,16 @@ write :: proc(s: ^Server, c: ^Conn) {
 	if c.sent >= len(c.out) {
 		clear(&c.out)
 		c.sent = 0
-		if n := min(c.big.left, s.out_max - len(c.next)); n > 0 && !c.dead && room(s, c, &c.next, n) {
+		// A body that stays is not copied: it goes out from where it lies, behind its head.
+		if c.still && c.big.left > 0 && (len(c.next) == 0 || planted(s, .Head_Behind_The_Body)) && !c.dead {
+			data := ([^]u8)(c.big.from)[c.big.at:][:min(c.big.left, s.out_max)]
+			append(&s.ops, io.Op{kind = .Send, fd = c.fd, user = user(s, c, .Send), data = data})
+			c.flying += {.Send}
+			c.direct = true
+			c.moved, c.checked, c.untaken, c.stale = s.now, s.now, max(int), .Untaken in c.flying
+			return
+		}
+		if n := min(c.big.left, s.out_max - len(c.next)); !c.still && n > 0 && !c.dead && room(s, c, &c.next, n) {
 			at := len(c.next)
 			non_zero_resize(&c.next, at + n)
 			c.big.fill(c.big.from, c.big.at, c.next[at:])

@@ -111,10 +111,10 @@ html  :: proc(r: ^Response, body: string, status := 200) { r.status, r.type, r.b
 json  :: proc(r: ^Response, body: []u8, status := 200) { r.status, r.type, r.body = status, "application/json", body }
 bytes :: proc(r: ^Response, type: string, body: []u8, status := 200) { r.status, r.type, r.body = status, type, body }
 
-// static is for a body that stays where it is as long as the server runs, such as a file that is in the program. It is not copied as a
-// whole, but piece by piece while the client takes it.
+// static is for a body that stays where it is as long as the server runs, such as a file that is in the program. A long one, 16 KB
+// and more, is not copied at all: it goes out from where it lies. A short one is copied, because that costs less than a send of its own.
 static :: proc(r: ^Response, type: string, body: []u8, status := 200) {
-	r.status, r.type, r.size, r.from = status, type, len(body), raw_data(body)
+	r.status, r.type, r.size, r.from, r.still = status, type, len(body), raw_data(body), true
 	r.fill = proc(from: rawptr, at: int, to: []u8) { copy(to, ([^]u8)(from)[at:][:len(to)]) }
 }
 

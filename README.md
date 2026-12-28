@@ -60,7 +60,7 @@ To use it, put the folder next to your program or into a collection, and import 
 | `header(q, "accept")` | A field, whatever its large letters. `field(q, i)` gives all of them, of which there are `q.count` |
 | `q.body` | The whole body |
 | `text`, `html`, `json`, `bytes` | The answer: `skadi.json(r, data, 201)` |
-| `static` | A body that stays where it is, such as a file from `#load`. It is sent piece by piece |
+| `static` | A body that stays where it is, such as a file from `#load`. A long one goes out from there without a copy |
 | `header(r, "location", "/")` | One more field. It refuses what would end the line, so no client can write fields of its own |
 | `later(r)` | A ticket for an answer that comes later: `skadi.answer(ticket, response)`, once and from any thread. See [examples/later](examples/later/main.odin) |
 
@@ -86,7 +86,7 @@ A router, middleware, cookies, compression and files from a disk are not planned
 `./check` runs all of this, in half a minute on an M5.
 
 - **The simulation** ([sim](sim/README.md)) is a kernel, a network and clients that only pretend. It cuts every read and every write, delays, loses, reorders, refuses memory and lets clients disappear, up to 70,000 worlds a second. The same seed is the same world on every machine, so whatever goes wrong goes wrong again.
-- **Mistakes that are put in on purpose.** 74 of them, such as a buffer that goes back twice or a clock that is not stopped. The simulation finds each, half of them within ten worlds. A test that cannot find a mistake is not worth much.
+- **Mistakes that are put in on purpose.** 76 of them, such as a buffer that goes back twice or a clock that is not stopped. The simulation finds each, half of them within ten worlds. A test that cannot find a mistake is not worth much.
 - **Every way to change 96 small stories** in up to two places: 260,000 in a second. In up to three it is 8.7 million, and that was done once for this release.
 - **The pretended kernel is held against the real ones** with 59 questions, such as "a receive waits, five bytes come, then a reset". io_uring, epoll and kqueue have answered them, and the pretended ones know every answer. Each push asks the kernels of GitHub's machines again, and `sim/ask.sh` asks yours.
 - **The parser** gets 150,000 streams of requests, two thirds of them damaged, whole and in pieces of any size. The same bytes have to give the same answer, and a second parser has to agree.

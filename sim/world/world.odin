@@ -387,6 +387,7 @@ chaos :: proc(w: ^World) {
 		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, knock_us = 5_000, tick = uint(often(c, 9, 7, 0)),
 	}
 	w.config.stop_us = i64(often(c, 0, 0, 30_000, 8_000))
+	w.config.direct_min = often(c, 1, 1, 100, 1 << 30)      // whether a body that stays is copied all the same
 	w.f.tolerance += 2 << w.config.tick        // whatever the server does by the clock is up to one tick late, and sometimes twice
 	if pick(c, 6) == 1 { w.f.stop_at = 1000 + i64(pick(c, 60_000)) }
 	w.f.aborted, w.f.empty = percent(c), percent(c)

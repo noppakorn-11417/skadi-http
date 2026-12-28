@@ -12,7 +12,7 @@ import io "../../io"
 //
 //	GET  /now/<id>           an answer at once: now <id>
 //	GET  /wait/<us>/<id>     an answer that comes so many microseconds later: wait <id>
-//	GET  /big/<size>/<id>    a body of this size, made while it is sent
+//	GET  /big/<size>/<id>    a body of this size, made while it is sent. With an even id it lies in memory and stays there
 //	POST /echo               the body, as it came
 
 Asked  :: struct { ticket: core.Ticket, id: u32, wait: i64 }
@@ -39,8 +39,26 @@ app :: proc(q: ^core.Request, r: ^core.Response) {
 		r.size = number(word(&rest))
 		r.from = rawptr(uintptr(number(word(&rest))))
 		r.fill = proc(from: rawptr, at: int, to: []u8) { for &b, i in to { b = big_byte(u32(uintptr(from)), at + i) } }
+		if id := int(uintptr(r.from)); id % 2 == 0 && id < len(stills) && r.size <= len(stills[id]) {
+			r.from, r.still = &stills[id], true
+			r.fill = proc(from: rawptr, at: int, to: []u8) { copy(to, ([^]u8)(from)[at:][:len(to)]) }
+		}
 	case: r.status = 404
 	}
+}
+
+// What the bodies that stay are made of: the first bytes of the answer of each even id.
+@(private)
+stills: [128][4096]u8
+
+@(private)
+@(init)
+make_stills :: proc "contextless" () { for &s, id in stills { for &b, at in s { b = big_byte(u32(id), at) } } }
+
+// stays says whether all of these bytes are of a body that stays. That memory is never given back.
+stays :: proc(p: []u8) -> bool {
+	base, at := uintptr(&stills), uintptr(raw_data(p))
+	return at >= base && at + uintptr(len(p)) <= base + size_of(stills)
 }
 
 // big_byte is the byte at one place of a large answer.
