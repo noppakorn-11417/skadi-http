@@ -1,6 +1,9 @@
 // The app that the judges ask. It only uses what the library offers to everybody.
 //
-//	judge <port> [ready|ring] [threads <how many>] [idle <seconds>]
+//	judge <port> [ready|ring] [threads <how many>] [idle <seconds>] [tls <folder> [openssl]]
+//
+// With `tls` there is a second door at the next port. Its certificates come into that folder, for whoever wants to trust them: 0.pem is for localhost,
+// 1.pem, which is an old one with RSA, for c.test, and both.pem is both.
 //
 //	GET  /now/<id>             now <id>
 //	GET  /wait/<us>/<id>       wait <id>, so many microseconds later: from another thread, from the loop of this one, or over a connection
@@ -22,9 +25,13 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import skadi "../.."
+import "../../openssl"
+import "../../tls13"
+import "../papers"
 
 main :: proc() {
 	config := skadi.Config{port = 8080, handler = handler}
+	folder, library := "", false
 	if len(os.args) > 1 { config.port, _ = strconv.parse_int(os.args[1]) }
 	for a, i in os.args {
 		switch a {
@@ -32,8 +39,22 @@ main :: proc() {
 		case "ring":    config.engine = .Ring
 		case "threads": config.threads, _ = strconv.parse_int(os.args[i + 1])
 		case "idle":    n, _ := strconv.parse_int(os.args[i + 1]); config.idle = time.Duration(n) * time.Second
+		case "tls":     folder = os.args[i + 1]
+		case "openssl": library = true
 		}
 	}
+	side: ^skadi.Side
+	if folder != "" {
+		mine := [2]skadi.Certificate{papers.make_one(.P256, {"localhost"}), papers.make_one(.RSA, {"c.test"})}
+		for x, i in mine { assert(os.write_entire_file(fmt.tprintf("%s/%d.pem", folder, i), x.chain) == nil, "the folder is not there") }
+		assert(os.write_entire_file(fmt.tprintf("%s/both.pem", folder), strings.concatenate({string(mine[0].chain), string(mine[1].chain)}, context.temp_allocator)) == nil)
+		bad: skadi.TLS_Error
+		if library { side, bad = openssl.server({certificates = mine[:]}) } else { side, bad = tls13.server({certificates = mine[:]}) }
+		if bad != nil { fmt.eprintln("no TLS:", bad); os.exit(1) }
+		for x in mine { skadi.delete_certificate(x) }
+	}
+	doors := [2]skadi.Door{{port = config.port}, {port = config.port + 1, tls = side}}
+	config.doors = doors[:2 if side != nil else 1]
 	if config.threads == 0 { config.threads = os.get_processor_core_count() }
 	config.begins, config.ends = begins, ends
 	listener, _ := net.listen_tcp({net.IP4_Loopback, 0})
@@ -51,6 +72,7 @@ main :: proc() {
 	thread.join(others)
 	thread.destroy(others)
 	net.close(listener)
+	if side != nil { side.free(side) }
 }
 
 handler :: proc(q: ^skadi.Request, r: ^skadi.Response) {

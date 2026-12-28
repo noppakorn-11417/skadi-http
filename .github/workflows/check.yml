@@ -36,3 +36,7 @@ jobs:
       - run: uname -a && "$ODIN" version && ./check
       - name: Ask the kernel of this machine
         run: sim/ask.sh
+      - name: Let every client of TLS on this machine talk to the server
+        run: |
+          test/clients/run.sh && test/clients/run.sh openssl
+          if [ "$RUNNER_OS" = Linux ]; then test/clients/run.sh ready && test/clients/run.sh openssl ready; fi
