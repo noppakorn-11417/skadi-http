@@ -8,6 +8,7 @@ import "core:simd"
 import "core:sync"
 import "core:thread"
 import "core:time"
+import blocks "blocks"
 import core "core"
 import h1 "h1"
 import head "head"
@@ -64,6 +65,7 @@ Server :: struct {
 Thread :: struct {
 	using _:  struct #align (64) { load: int },   // connections that it has, or will get. Others look at it
 	core:     core.Server,
+	cache:    blocks.Cache,      // the blocks that its connections give back, for the next ones
 	loop:     loop.Loop,
 	server:   ^Server,
 	number:   int,
@@ -204,6 +206,7 @@ wait :: proc(s: ^Server) {
 		// The kernel lets go of the buffers before their memory goes.
 		if t.is_up { loop.destroy(&t.loop) }
 		core.destroy_server(&t.core)
+		blocks.destroy_cache(&t.cache)
 		thread.destroy(t.handle)
 	}
 	net.close(s.listener)
@@ -266,7 +269,8 @@ run :: proc(data: rawptr) {
 		tick = 16,
 	}
 	k := &t.core
-	core.make_server(k, config, i32(s.listener) if t.number == 0 else -1, s.allocator, &s.names, s.tables)
+	blocks.make_cache(&t.cache, s.allocator)
+	core.make_server(k, config, i32(s.listener) if t.number == 0 else -1, blocks.allocator(&t.cache), &s.names, s.tables)
 	good := loop.start(&t.loop, !t.ring, t.dense, k.pool, k.buffer_size, k.buffer_size + core.SLACK)
 	intrinsics.atomic_store_explicit(&t.is_up, good, .Seq_Cst)
 	sync.wait_group_done(&s.up)

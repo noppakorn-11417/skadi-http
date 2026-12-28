@@ -7,7 +7,7 @@ step() { # name, command...: says OK and the last line, or FAILED and everything
   if "$@" > "$out/said" 2>&1; then printf '%-10s OK      %3d s  %s\n' "$name" $((SECONDS - t)) "$(grep -v '^$' "$out/said" | tail -1 | cut -c1-140)"; else printf '%-10s FAILED  %3d s\n' "$name" $((SECONDS - t)); tail -40 "$out/said"; bad=1; fi
 }
 compiles() {
-  for p in . head h1 io due core ready loop; do $ODIN check $p -no-entry-point -vet || return 1; done
+  for p in . blocks head h1 io due core ready loop; do $ODIN check $p -no-entry-point -vet || return 1; done
   for target in linux_amd64 linux_arm64 darwin_arm64; do $ODIN check . -no-entry-point -vet -target:$target || return 1; done
   for p in examples/* test/judge sim/litmus sim/cost; do $ODIN check $p -vet || return 1; done
   echo "for this system, for Linux and for macOS"

@@ -17,6 +17,7 @@ import "core:time"
 import skadi "../.."
 import core "../../core"
 import head "../../head"
+import blocks "../../blocks"
 import io "../../io"
 
 Counting :: struct { backing: runtime.Allocator, on: bool, allocs, frees, resizes: int }
@@ -94,7 +95,9 @@ main :: proc() {
 		idle_us = 60_000_000, request_us = 30_000_000, write_us = 30_000_000, linger_us = 1_000_000, knock_us = 100_000, stop_us = 10_000_000,
 		tick = 16,
 	}
-	core.make_server(&s, config, 1000, memory, &names, {transmute(simd.u8x16)low, transmute(simd.u8x16)high})
+	cache: blocks.Cache                          // as serve.odin does it
+	blocks.make_cache(&cache, memory)
+	core.make_server(&s, config, 1000, blocks.allocator(&cache), &names, {transmute(simd.u8x16)low, transmute(simd.u8x16)high})
 	s.date = FIXED_DATE
 
 	k: Kernel

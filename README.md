@@ -104,6 +104,7 @@ A small answer on an open connection takes 2.0 µs of a processor with io_uring 
 ```
 skadi.odin, serve.odin    what a program calls, and the threads
 core/                     the server: `step` hears what has happened and what time it is, and says what it wants next
+blocks/                   the memory of connections, kept for the next one
 h1/, head/                requests out of a stream that comes in any pieces
 loop/, ring/, ready/      io_uring, and epoll and kqueue, behind the same words
 io/                       those words
