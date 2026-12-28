@@ -1,39 +1,39 @@
 #!/bin/bash
 # ./check [quick]    Says whether everything is right that can be known on one machine. `quick` leaves out the mistakes that are put in on
-# purpose, which take the longest. It needs Odin (dev-2026-12) as `odin`, or in ODIN.
-cd "$(dirname "$0")"; ODIN=${ODIN:-odin}; out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; bad=0; start=$SECONDS
-step() { # name, command...: says OK and the last line, or FAILED and everything
-  local name=$1 t=$SECONDS; shift
-  if "$@" > "$out/said" 2>&1; then printf '%-10s OK      %3d s  %s\n' "$name" $((SECONDS - t)) "$(grep -v '^$' "$out/said" | tail -1 | cut -c1-140)"; else printf '%-10s FAILED  %3d s\n' "$name" $((SECONDS - t)); tail -40 "$out/said"; bad=1; fi
+# purpose. What does not need the result of something else runs at the same time. It needs Odin (dev-2026-12) as `odin`, or in ODIN.
+cd "$(dirname "$0")"; ODIN=${ODIN:-odin}; out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; start=$SECONDS
+step() { # name: says OK and the last line, or FAILED and everything
+  local t=$SECONDS
+  if "$1" > "$out/$1.all" 2>&1; then printf '%-10s OK      %3d s  %s\n' "$1" $((SECONDS - t)) "$(grep -v '^$' "$out/$1.all" | tail -1 | cut -c1-140)"
+  else printf '%-10s FAILED  %3d s\n' "$1" $((SECONDS - t)); tail -40 "$out/$1.all"; touch "$out/bad"; fi > "$out/$1.said"
 }
+together() { local name; for name in "$@"; do step "$name" & done; wait; for name in "$@"; do cat "$out/$name.said"; done; }
+
 compiles() {
-  for p in . blocks head h1 io due core ready loop; do $ODIN check $p -no-entry-point -vet || return 1; done
+  for p in . blocks head h1 io due core door ready engine loop crew; do $ODIN check $p -no-entry-point -vet || return 1; done
   for target in linux_amd64 linux_arm64 darwin_arm64; do $ODIN check . -no-entry-point -vet -target:$target || return 1; done
   for p in examples/* test/judge sim/litmus sim/cost; do $ODIN check $p -vet || return 1; done
   echo "for this system, for Linux and for macOS"
 }
-library()  { $ODIN test test -vet -define:ODIN_TEST_FANCY=false -out:"$out/tests" 2>&1 | tee "$out/tests.txt" | grep -v INFO; grep -q "All tests were successful" "$out/tests.txt"; }
-cuts()     { $ODIN build sim/cuts -vet -o:speed -define:COUNT=true -define:SKADI_SIM=true -out:"$out/cuts" && "$out/cuts" 1 5; }
-times()    { $ODIN build sim/due -vet -o:speed -out:"$out/due" && "$out/due"; }
-bell()     { $ODIN build sim/bell -vet -o:speed -out:"$out/bell" && "$out/bell" && echo "nothing is lost in any order, and without one of its fences something is"; }
-builds()   { $ODIN build sim/run -vet -o:speed -define:SKADI_SIM=true -out:"$out/sim"; }
-worlds()   { "$out/sim" run 1 200000; }
-stories()  { "$out/sim" all 2 | grep -v '^story'; }
-again()    { "$out/sim" same 2000; }
-kernels()  { "$out/sim" litmus sim/answers.txt && "$out/sim" litmus sim/answers-epoll.txt ready && "$out/sim" litmus sim/answers-kqueue.txt ready; }
-mistakes() { sim/mistakes.sh "$out/sim" 20; }
+library()    { $ODIN test test -vet -define:ODIN_TEST_FANCY=false -out:"$out/tests" 2>&1 | tee "$out/tests.txt" | grep -v INFO; grep -q "All tests were successful" "$out/tests.txt"; }
+cuts()       { $ODIN build sim/cuts -vet -o:speed -define:COUNT=true -define:SKADI_SIM=true -out:"$out/cuts" && "$out/cuts" 1 5; }
+times()      { $ODIN build sim/due -vet -o:speed -out:"$out/due" && "$out/due"; }
+bell()       { $ODIN build sim/bell -vet -o:speed -out:"$out/bell" && "$out/bell" && echo "nothing is lost in any order, and without one of its fences something is"; }
+simulation() { $ODIN build sim/run -vet -o:speed -define:SKADI_SIM=true -out:"$out/sim"; }
+worlds()     { "$out/sim" run 1 200000; }
+stories()    { "$out/sim" all 2 > "$out/ways"; local good=$?; grep -v '^story' "$out/ways"; return $good; }
+again()      { "$out/sim" same 2000; }
+io_uring()   { "$out/sim" litmus sim/answers.txt; }
+epoll()      { "$out/sim" litmus sim/answers-epoll.txt ready; }
+kqueue()     { "$out/sim" litmus sim/answers-kqueue.txt ready; }
+mistakes()   { sim/mistakes.sh "$out/sim" 20; }
 
-step compiles compiles
-step library library
-step cuts cuts
-step times times
-step bell bell
-step simulation builds
+together compiles cuts times bell simulation
+together library                                   # it looks at the clock, so nothing else runs meanwhile
 if [ -x "$out/sim" ]; then
-  step worlds worlds
-  step stories stories
-  step again again
-  step kernels kernels
-  [ "$1" = quick ] || step mistakes mistakes
+  together again io_uring epoll kqueue
+  together worlds
+  together stories
+  [ "$1" = quick ] || together mistakes
 fi
-[ $bad = 0 ] && echo "everything is right, after $((SECONDS - start)) s" || { echo "something is wrong"; exit 1; }
+[ ! -e "$out/bad" ] && echo "everything is right, after $((SECONDS - start)) s" || { echo "something is wrong"; exit 1; }

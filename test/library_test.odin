@@ -152,9 +152,9 @@ nobody_has_more_than_the_others :: proc(t: ^testing.T) {
 	defer finish(&s)
 	clients: [80]net.TCP_Socket
 	for &c in clients { c = connect(t, &s); net.send_tcp(c, transmute([]u8)string("GET / HTTP/1.1\r\nHost: a\r\n\r\n")); buffer: [512]u8; net.recv_tcp(c, buffer[:]) }
-	for &x, i in s.threads { load := sync.atomic_load(&x.load); testing.expectf(t, load == 20, "thread %d has %d of 80", i, load) }
+	for &x, i in s.crew.members { load := sync.atomic_load(&x.load); testing.expectf(t, load == 20, "thread %d has %d of 80", i, load) }
 	for c in clients { net.close(c) }
-	for _ in 0 ..< 200 { left := 0; for &x in s.threads { left += sync.atomic_load(&x.load) }; if left == 0 { return }; time.sleep(5 * time.Millisecond) }
+	for _ in 0 ..< 200 { left := 0; for &x in s.crew.members { left += sync.atomic_load(&x.load) }; if left == 0 { return }; time.sleep(5 * time.Millisecond) }
 	testing.fail_now(t, "somebody still counts for a thread after he has gone")
 }
 

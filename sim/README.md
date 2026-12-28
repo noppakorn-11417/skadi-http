@@ -1,6 +1,6 @@
 # The simulation
 
-The server in [core](../core) never calls the kernel. It has one procedure, `step(server, now, completions)`, and leaves in `ops` what it wants next: accept, receive, send, shut down, close. So the same server runs on a kernel that only pretends, with a clock of its own.
+The server in [core](../core) never calls the kernel. It has one procedure, `step(server, now, completions)`, and leaves in `ops` what it wants next: receive, send, shut down, close. The [loop](../loop) that goes round, the [crew](../crew) of threads and the [door](../door) speak with the kernel through [engine](../engine) alone. So all of them run on a kernel that only pretends, with a clock of its own.
 
 ```console
 $ odin build sim/run -o:speed -define:SKADI_SIM=true -out:sim.bin
@@ -15,13 +15,17 @@ $ ./sim.bin all 3                  # every small story with up to three changes
 
 **The kernel promises what the manual promises, and no more.** Requests that were made together happen in any order. A receive that stays armed ends whenever it likes. A cancel comes too late. A descriptor number belongs to the next one as soon as it is free.
 
+**Several threads are one.** Each of them has its loop and its server, and they take turns in one world. While one is inside of a call to the kernel the others go on, so whatever could happen between two of them does. What a processor may do besides, with two threads that write and look at the same time, is for `bell/`.
+
+**Somebody does anything with the loops.** Next to the server there is a program that waits for descriptors, watches them, sets times, puts things off, tells other threads something and takes it all back, whenever chance wants it to ([world/busybody.odin](world/busybody.odin)). It writes down what each of them has promised, and looks whether that is kept. There is a database as well, which some of the answers come from.
+
 **The clients judge.** They know every byte that has to come. When a connection ends too early, the server needs a reason. In the end everything has to be back: buffers, memory, descriptors, places.
 
 | | |
 |---|---|
-| `world/` | The two pretended kernels, the network, the clients with the judge, the small stories, the app |
+| `world/` | The two pretended kernels, the network, the clients with the judge, the threads, the program with its database, the small stories |
 | `run/` | The program above |
-| `mistakes.sh` | All mistakes that can be put in, one after the other. A new one gets a name in `Bug`, and one line where it does the wrong thing |
+| `mistakes.sh` | All mistakes that can be put in. A new one gets a name in the `Bug` of its package, and one line where it does the wrong thing |
 | `ask.sh`, `litmus/`, `script/` | The same small questions for the kernel of this machine and for the pretended ones. Run it when there is a new kernel |
 | `answers*.txt` | What Linux 6.12 and macOS 26 have answered, for `./check` |
 | `cuts/`, `scalar/` | The parser, whole and in pieces, and next to a second one |

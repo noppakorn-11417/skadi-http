@@ -1,8 +1,11 @@
 // Small questions to the real kernel, each asked many times. What comes back is written down as a line of text, and
 // ../run asks the pretended kernel the same (`sim litmus <file>`): it has to know every answer that the real one gives.
 //
-//	litmus <how many times> [ready|uring] [patience]     `ready`: epoll answers and not io_uring. On macOS it is always kqueue
-//	                                                     `patience`: so many times longer nothing has to happen (1)
+//	litmus <how many times> [ready|uring] [patience] [part of]
+//
+//	ready      epoll answers and not io_uring. On macOS it is always kqueue
+//	patience   so many times longer nothing has to happen (1)
+//	part of    such as `0 4`: only every fourth question. Most of the time goes by with waiting, so four can ask at once
 package litmus
 
 import "core:c"
@@ -15,13 +18,13 @@ import "core:strings"
 import "core:sys/posix"
 import "core:time"
 import io "../../io"
-import loop "../../loop"
+import engine "../../engine"
 import "../script"
 
 BUFFERS, SIZE, STRIDE :: 4, 64, 64
 LONG, SHORT: i64 = 1500, 400
 
-l: loop.Loop
+e: engine.Engine
 by_ready: bool
 fewer := 1
 pool: [BUFFERS * STRIDE]u8
@@ -32,7 +35,8 @@ came_in: [dynamic]i32     // who was accepted
 left_over: [64]io.Completion
 data: [1 << 20]u8         // what is sent. It does not matter what it is
 
-ask :: proc(op: io.Op) { loop.ask(&l, op) }
+ask  :: proc(op: io.Op) { engine.ask(&e, op) }
+take :: proc(done: []io.Completion, us: i64) -> []io.Completion { got, _ := engine.take(&e, done, us); return got }
 
 // The kernel chooses the port. One that we choose could belong to a client by then: Linux takes theirs from 32768 to 60999.
 listen :: proc() -> (fd: i32, port: u16) {
@@ -46,13 +50,20 @@ listen :: proc() -> (fd: i32, port: u16) {
 // quiet waits until nothing has come for a while, and writes down what came.
 quiet :: proc(line: ^strings.Builder, us: i64) {
 	done: [64]io.Completion
+	since := time.tick_now()
 	for {
-		got := loop.take(&l, done[:], us)
+		got := take(done[:], us)
 		if len(got) == 0 { return }
+		again := true
 		for x in got {
 			script.write_down(line, x)
 			if x.user.kind == .Accept && x.res >= 0 { append(&came_in, x.res) }
+			again &= x.user.kind == .Wait && .More in x.flags
 		}
+		// What can be done is said again each time that somebody looks. That is no news.
+		if !again { since = time.tick_now(); continue }
+		if time.tick_since(since) > time.Duration(us) * time.Microsecond { return }
+		time.sleep(50 * time.Microsecond)
 	}
 }
 
@@ -91,13 +102,14 @@ at_the_door :: proc(s: script.Script) -> string {
 		#partial switch v in step {
 		case script.Fill: panic("not at the door")
 		case script.Ask:
-			op := io.Op{kind = v.kind, fd = door, user = {kind = v.kind, slot = v.name}}
-			if v.kind == .Recv { op.fd = came_in[len(came_in) - 1] }
+			op := io.Op{kind = v.kind, fd = door, user = {kind = v.kind, slot = v.name}, out = v.out, stays = v.stays}
+			if v.kind != .Accept && v.target != .Accept { op.fd = came_in[len(came_in) - 1] }
 			if v.target != .None { op.target = {kind = v.target, slot = v.of} }
 			ask(op)
 		case script.Come:  connect(clients[came], at); came += 1
 		case script.Write: send(clients[came - 1], v.size)
 		case script.Break: gone(clients[came - 1]); clients[came - 1] = -1
+		case script.Gone:  posix.close(posix.FD(pop(&came_in)))
 		case script.Room:
 			lowest := posix.dup(0)
 			posix.close(lowest)
@@ -119,18 +131,26 @@ at_the_door :: proc(s: script.Script) -> string {
 	return strings.to_string(line)
 }
 
-rest :: proc() { done: [64]io.Completion; for { got := loop.take(&l, done[:], 300); if len(got) == 0 { break } } }
+rest :: proc() { done: [64]io.Completion; for len(take(done[:], 300)) > 0 {} }
 
 one :: proc(s: script.Script) -> string {
 	if s.door { return at_the_door(s) }
 	line := strings.builder_make()
-	client := client_make(s.small)
-	connect(client, port)
+	client := posix.FD(-1)
 	server: i32
-	for {
-		server = i32(posix.accept(posix.FD(listener), nil, nil))
-		if server >= 0 { break }
-		posix.poll(&posix.pollfd{fd = posix.FD(listener), events = {.IN}}, 1, 1000)
+	if s.file {
+		path := [?]u8{'/', 't', 'm', 'p', '/', 'l', 'i', 't', 'm', 'u', 's', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
+		server = i32(posix.mkstemp(cstring(&path[0])))
+		assert(server >= 0, "there is no file")
+		posix.unlink(cstring(&path[0]))
+	} else {
+		client = client_make(s.small)
+		connect(client, port)
+		for {
+			server = i32(posix.accept(posix.FD(listener), nil, nil))
+			if server >= 0 { break }
+			posix.poll(&posix.pollfd{fd = posix.FD(listener), events = {.IN}}, 1, 1000)
+		}
 	}
 	when ODIN_OS == .Darwin { posix.fcntl(posix.FD(server), .SETFL, transmute(i32)posix.O_Flags{.NONBLOCK}) } else {
 		// io_uring waits by itself, whatever the descriptor says. The engine for epoll has them all without waiting.
@@ -139,33 +159,38 @@ one :: proc(s: script.Script) -> string {
 	small: i32 = 4096
 	if s.small { posix.setsockopt(posix.FD(server), posix.SOL_SOCKET, .SNDBUF, &small, size_of(small)) }
 	given := 0
-	left := false
+	left, closed, filled := s.file, false, false
 	for step in s.steps {
 		switch v in step {
 		case script.Ask:
-			op := io.Op{kind = v.kind, fd = server, user = {kind = v.kind, slot = v.name}, data = data[:v.size], now = v.now, both = v.both}
+			op := io.Op{kind = v.kind, fd = server, user = {kind = v.kind, slot = v.name}, data = data[:v.size], now = v.now, both = v.both, out = v.out, stays = v.stays}
+			closed |= v.kind == .Close
 			if v.target != .None { op.target = {kind = v.target, slot = v.of} }
 			ask(op)
 		case script.Write:   send(client, v.size)
 		case script.End:     posix.shutdown(client, .WR)
 		case script.Break:   gone(client); left = true
-		case script.Read:    strings.write_string(&line, script.read_name(read_all(client)))
+		case script.Read:    n, end := read_all(client); strings.write_string(&line, script.read_name(n, end, filled))
 		case script.Quiet:   quiet(&line, SHORT if s.times > 0 else LONG)
 		case script.Now:     quiet(&line, 0)
 		case script.Fill:
+			filled = true
 			for full := false; !full; {
 				ask({kind = .Send, fd = server, user = {kind = .Stray}, data = data[:1 << 14], now = true})
-				for { got := loop.take(&l, left_over[:], LONG); if len(got) == 0 { break }; for x in got { if x.res == io.AGAIN { full = true } } }
+				for { got := take(left_over[:], LONG); if len(got) == 0 { break }; for x in got { if x.res == io.AGAIN { full = true } } }
 			}
 		case script.Come, script.Room: panic("only at the door")
+		case script.Take:
+			b: [4096]u8
+			for posix.poll(&posix.pollfd{fd = posix.FD(server), events = {.IN}}, 1, 0) > 0 { if posix.recv(posix.FD(server), &b[0], len(b), {}) <= 0 { break } }
+			strings.write_string(&line, "; [taken]")
+		case script.Gone: posix.close(posix.FD(server)); closed = true
 		case script.Buffers: for i in given ..< given + v.count { ask({kind = .Give, buffer = u16(i % BUFFERS)}) }; given += v.count
 		}
 	}
 	quiet(&line, LONG)
 	// Everything goes, whatever it is still doing.
 	if !left { posix.close(client) }
-	closed := false
-	for step in s.steps { if a, ok := step.(script.Ask); ok && a.kind == .Close { closed = true } }
 	if !closed {
 		ask({kind = .Cancel, fd = server, user = {kind = .Stray}})
 		rest()
@@ -193,9 +218,12 @@ main :: proc() {
 	if len(os.args) > 1 { times, _ = strconv.parse_int(os.args[1]) }
 	by_ready = ODIN_OS != .Linux || len(os.args) > 2 && os.args[2] == "ready"
 	if len(os.args) > 3 { n, _ := strconv.parse_int(os.args[3]); LONG *= i64(n); SHORT *= i64(n); fewer = n }
+	part, of := 0, 1
+	if len(os.args) > 5 { part, _ = strconv.parse_int(os.args[4]); of, _ = strconv.parse_int(os.args[5]) }
 	listener, port = listen()
-	assert(loop.start(&l, by_ready, false, pool[:], SIZE, STRIDE), "this kernel cannot do that")
-	for s in script.ALL {
+	assert(engine.start(&e, by_ready, false, pool[:], SIZE, STRIDE), "this kernel cannot do that")
+	for s, i in script.ALL {
+		if i % of != part { continue }
 		seen: map[string]int
 		n := s.times / fewer if s.times > 0 else times
 		for _ in 0 ..< n {
@@ -220,13 +248,13 @@ drain :: proc() {
 		done: [16]io.Completion
 		empty := false
 		for {
-			got := loop.take(&l, done[:], 200)
+			got := take(done[:], 200)
 			if len(got) == 0 { break }
 			for x in got { if x.res == io.NO_BUFFERS { empty = true } }
 		}
 		if empty { break }
 		ask({kind = .Cancel, fd = i32(pair[0]), user = {kind = .Stray}})
-		for { got := loop.take(&l, done[:], 100); if len(got) == 0 { break } }
+		for len(take(done[:], 100)) > 0 {}
 	}
 	ask({kind = .Close, fd = i32(pair[0]), user = {kind = .Stray}})
 	rest()

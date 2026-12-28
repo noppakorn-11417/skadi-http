@@ -9,7 +9,7 @@ import io "../../io"
 // Each is told four times: with the pretended io_uring and with the pretended epoll, and each of them once with a kernel that says
 // everything at once, and once with one that does or says a single thing for each call. That one also puts what comes into the same buffer,
 // one behind the other.
-TALES   :: 24
+TALES   :: 40
 STORIES :: 4 * TALES
 
 small_story :: proc(w: ^World, number: int) {
@@ -109,6 +109,51 @@ small_story :: proc(w: ^World, number: int) {
 		w.config.slots = 1
 	case 23: // only the head is wanted, and then a long answer behind it
 		say(w, 0, {.Head_Of_Big, big, now}).ahead = 3
+	case 24: // two ask the database of their thread
+		say(w, 0, {.Ask, .Ask}); say(w, 10, {.Ask})
+		w.f.breaks = 1
+	case 25: // it answers at the moment when nobody wants to wait any longer
+		say(w, 0, {.Ask, now}, takes = 3800)
+	case 26: // two threads, and two clients
+		say(w, 0, {now}); say(w, 10, {now})
+		w.f.threads = 2
+	case 27: // two threads and one descriptor: whoever leaves one of them makes room at the other
+		say(w, 0, {now}); say(w, 10, {now}); say(w, 20, {now})
+		w.f.threads, w.f.descriptors = 2, 1
+	case 28: // two threads with one place each, and somebody comes when the last one leaves
+		say(w, 0, {now}).stays = 5000
+		say(w, 10, {now})
+		say(w, 30_000, {now}).follows = 2
+		w.f.threads, w.config.slots = 2, 1
+	case 29: // two threads have to stop when somebody comes
+		say(w, 0, {now}); say(w, 150, {now})
+		w.f.threads, w.f.stop_at = 2, 1150
+	case 30: // two doors
+		say(w, 0, {now}); say(w, 10, {now}).door = 1
+		w.f.doors, w.f.stop_at = 2, 1400
+	case 31: // somebody does anything with the loop of the only thread
+		w.f.busybody, w.f.deeds = 6, "0.24.6"
+	case 32: // or with those of two, and they have to stop meanwhile
+		w.f.threads, w.f.busybody, w.f.deeds, w.f.stop_at = 2, 4, "4206", 1200
+	case 33: // a thread that somebody needs has to stop
+		say(w, 0, {now})
+		w.f.holds, w.f.stop_at, w.config.stop_us = 1, 1300, 8000
+	case 34: // the answer comes from another thread when the server has to stop
+		say(w, 0, {wait, now}).ahead = 2
+		say(w, 10, {wait})
+		w.f.threads, w.f.stop_at = 2, 1400
+	case 35: // somebody waits for a line in both ways, and the server has something to do as well
+		say(w, 0, {.Ask}); say(w, 100, {now})
+		w.f.breaks, w.f.no_waits, w.f.busybody, w.f.deeds = 1, 1, 2, "46"
+	case 36: // he waits for something, and takes it back at once
+		w.f.busybody, w.f.deeds = 4, "4747"
+	case 37: // he watches a line, takes that back while he is called, and puts something off
+		w.f.busybody, w.f.deeds = 5, "6.700"
+	case 38: // many times, and most of them are taken back
+		w.f.busybody, w.f.deeds = 10, "222277722."
+	case 39: // two lines are watched, and one of them says something in every round
+		say(w, 0, {now})
+		w.f.no_waits, w.f.busybody, w.f.deeds = 1, 4, "664."
 	}
 }
 
@@ -126,6 +171,7 @@ say :: proc(w: ^World, after: i64, kinds: []Want_Kind, closes := false, takes :=
 		#partial switch kind {
 		case .Now:  k.n = len(fmt.bprintf(text[:], "now %d", id)); fmt.sbprintf(&b, "GET /now/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", id, last)
 		case .Wait: k.n = len(fmt.bprintf(text[:], "wait %d", id)); fmt.sbprintf(&b, "GET /wait/%d/%d HTTP/1.1\r\nhost: a\r\n\r\n", takes, id)
+		case .Ask:  k.n = len(fmt.bprintf(text[:], "ask %d", id)); fmt.sbprintf(&b, "GET /ask/%d/%d HTTP/1.1\r\nhost: a\r\n\r\n", takes, id)
 		case .Big, .Head_Of_Big: k.n = 90; fmt.sbprintf(&b, "%s /big/90/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", "GET" if kind == .Big else "HEAD", id, last)
 		case .Waits:
 			k.n = 30

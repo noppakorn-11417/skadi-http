@@ -47,8 +47,6 @@ Bug :: enum {
 	Half_Close_Is_The_End,            // the client has said everything, and still wants its answers
 	End_Not_Seen,                     // the client has said everything and has its answers, and nobody closes
 	Lingering_Left_Out,               // closed with unread data: the kernel throws the last answer away
-	Accept_Not_Armed_Again,
-	Accept_Dead_After_Too_Many,       // no descriptor was free
 	Idle_Clock_Not_Stopped,           // an answer that takes long is taken for silence
 	No_Limit_For_A_Slow_Reader,
 	No_Limit_While_Lingering,
@@ -56,18 +54,13 @@ Bug :: enum {
 	Memory_Refused_Not_Noticed,       // an append that failed
 	Second_Answer,                    // the time for a request is up while its answer is on the way
 	Stop_Forgets_The_Idle,            // the server ends, and the connections that have nothing to do stay until their time is up
-	Accept_Canceled_Once,             // the server ends, but the cancel of the accept came too late
 	Error_Without_Close,              // after a request that cannot be read, the next bytes mean nothing
 	Armed_When_Full,                  // a receive for which there is no room
-	Newcomers_First,                  // somebody is sent away, and the next completion would have made room
 	Next_Request_Waits,               // it is there and could be answered, but nobody looks before the last send is done
 	Stop_Ignores_The_Unheard,         // a request came before the stop, and it is still in the socket
 	Shutdown_Not_Heard,               // the shutdown fails because the client is gone, and the server waits for it all the same
 	The_Dead_Hold_Places,             // clients that are gone, and the kernel has not said so
-	Canceled_Without_A_Pause,         // what has not even begun cannot be canceled, and the server asks again and again
 	Close_Before_The_Shutdown,        // the kernel has not done the shutdown yet, and then it does it to whoever has the number
-	Accept_Goes_Round,                // the system has no files or no memory, and the accept is armed again at once, for ever
-	Door_Stays_Closed,                // no descriptor was free, then one is, and the pause goes on
 	Interrupted_Is_Dead,              // a request that was interrupted is taken for a connection that has failed
 	Buffer_By_The_Result,             // a buffer that comes with nothing in it does not go back
 	Memory_Kept_To_The_End,           // what a connection had read stays until the last completion has come
@@ -87,24 +80,6 @@ Bug :: enum {
 	Shut_Once,                        // a receive may miss that nothing more comes, and then it waits for ever
 	Head_Behind_The_Body,             // a long body that stays goes out, and its head has not been sent yet
 	Short_Body_Taken_For_Whole,       // the same send takes fewer bytes than it got
-	// Not here, but in ../ready, which stands between the server and epoll or kqueue. The names are the same there.
-	Short_Read_Hides_The_End,
-	Heard_By_Nobody,
-	Nobody_Told_Of_The_Writer,
-	Too_Much_At_Once_Forgotten,
-	Old_One_Under_The_New_Number,
-	No_Buffer_Not_Said,
-	Canceled_And_Not_Said,
-	Full_Is_Free,
-	// And in ../h1, which reads the requests.
-	Head_Limit_By_The_Cut,
-	Body_Of_Two_Buffers,
-	Head_Of_Somebody_Else,
-	Trailers_Are_A_Request,
-	Extra_Not_Counted,
-	Nobody_Says_Go_On,
-	Read_Before_The_End,
-	The_Same_At_The_Beginning,
 }
 
 Request :: h1.Request
@@ -150,6 +125,7 @@ Config :: struct {
 	direct_min:  int,     // a body that stays is sent from where it lies when it is at least this long. 0: 16 KB
 	tick:        uint,    // every limit is good to 1 << tick microseconds
 	bug:         Bug,
+	h1_bug:      h1.Bug,  // see ../h1
 }
 
 State :: enum u8 { Free, Open, Lingering, Ending, Closing }
@@ -198,24 +174,18 @@ when PLANTED {
 
 Server :: struct {
 	using config: Config,
-	listener:     i32,
 	conns:        []Conn,
 	soon:         due.Table,     // when each of them has to be looked at, or earlier
 	free:         [dynamic]u32,
 	pool:         []u8,
 	ops:          [dynamic]io.Op,
 	now:          i64,
-	accepting:    bool,
-	accept_at:    i64,
-	refused:      uint,          // how many accepts in a row have failed
-	asked_at:     i64,           // when the accept was armed, and when somebody left last
-	left_at:      i64,
 	date:         string,        // for the answers, when somebody keeps it up to date
 	stopping:     bool,
 	stopped_at:   i64,
-	locking:      bool,          // the accept is being canceled
-	again:        i64,           // from when on that may be asked for once more
+	busy:         bool,          // a connection is being looked at, or a handler runs. Then nobody may come with something else
 	live:         int,
+	gone:         int,           // so many have left since the beginning
 	scarce:       bool,          // three of four places are taken
 	memory:       runtime.Allocator,   // for what connections need. It may refuse
 	scratch:      Scratch,             // the temp_allocator of the handler
@@ -223,12 +193,12 @@ Server :: struct {
 	request:      Request,       // the one that is being answered. All connections share it
 }
 
-make_server :: proc(s: ^Server, config: Config, listener: i32, memory: runtime.Allocator, names: ^head.Names, tables: head.Tables) {
-	s^ = {config = config, listener = listener, memory = memory}
+make_server :: proc(s: ^Server, config: Config, memory: runtime.Allocator, names: ^head.Names, tables: head.Tables) {
+	s^ = {config = config, memory = memory}
 	if s.direct_min <= 0 { s.direct_min = 16 << 10 }       // a send costs more than copying a short body
 	make_scratch(&s.scratch, 64 << 10, context.allocator)
 	h1.make_common(&s.http, names, tables, make([]h1.Memo, s.memo), s.head_max, s.body_max, s.extra_max)
-	if s.bug >= .Head_Limit_By_The_Cut { s.http.bug = h1.Bug(int(s.bug) - int(Bug.Head_Limit_By_The_Cut) + 1) }
+	s.http.bug = s.h1_bug
 	s.conns = make([]Conn, s.slots)
 	due.make_table(&s.soon, s.slots, s.tick)
 	s.free = make([dynamic]u32, 0, s.slots)
@@ -249,48 +219,36 @@ destroy_server :: proc(s: ^Server) {
 
 buffer_of :: proc(s: ^Server, id: u16) -> []u8 { return s.pool[int(id) * (s.buffer_size + SLACK):][:s.buffer_size] }
 
-// step takes what the kernel has done since the last time, and then looks at the clock.
+// step takes what the kernel has done since the last time, and then looks at the clock. What is not for a connection it leaves alone.
 step :: proc(s: ^Server, now: i64, done: []io.Completion) {
-	s.now = now
+	s.now, s.busy = now, true
+	defer s.busy = false
 	if s.stopping && s.stopped_at == 0 {
 		// Whoever has nothing to do goes now, and not when its time is up.
 		s.stopped_at = now
 		if !planted(s, .Nobody_Told_Of_The_Stop) { due.all_now(&s.soon, now, true) }
 	}
 	for c in done {
-		#partial switch c.user.kind {
-		case .Accept: if planted(s, .Newcomers_First) { accepted(s, c) }
-		case .Stray, .None:
-		case:
-			if c.user.slot == DOOR { s.locking = planted(s, .Accept_Canceled_Once); continue }
-			conn := &s.conns[c.user.slot]
-			if gen_of(s, conn) != c.user.gen {
-				// Hardly anything can come this late. A buffer may not get lost, whatever comes.
-				if .Buffer in c.flags { give(s, c.buffer) }
-				continue
-			}
-			completed(s, conn, c)
+		if int(c.user.slot) >= len(s.conns) || c.user.kind == .Stray { continue }
+		conn := &s.conns[c.user.slot]
+		if gen_of(s, conn) != c.user.gen {
+			// Hardly anything can come this late. A buffer may not get lost, whatever comes.
+			if .Buffer in c.flags { give(s, c.buffer) }
+			continue
 		}
+		completed(s, conn, c)
 	}
-	// Those who leave make room for those who come.
-	if !planted(s, .Newcomers_First) { for c in done { if c.user.kind == .Accept { accepted(s, c) } } }
 	times(s)
-	// A cancel can come too late, and then the accept goes on. So this asks until it has ended.
-	if s.stopping && s.accepting && !s.locking && s.now >= s.again {
-		append(&s.ops, io.Op{kind = .Cancel, fd = s.listener, user = {kind = .Cancel, slot = DOOR}, target = {kind = .Accept}})
-		s.locking = true
-		if !planted(s, .Canceled_Without_A_Pause) { s.again = s.now + AGAIN }
-	}
-	if !s.accepting && !s.stopping && s.now >= s.accept_at {
-		append(&s.ops, io.Op{kind = .Accept, fd = s.listener, user = {kind = .Accept}})
-		s.accepting, s.asked_at = true, s.now
-	}
 }
 
 // answer is for a request whose handler has said that the answer comes later. When its client has gone meanwhile, or it was answered
 // already, nothing happens.
+//
+// This may not be called while the server is busy: a handler that answers somebody else has to wait until it is done.
 answer :: proc(s: ^Server, now: i64, t: Ticket, r: ^Response) {
-	s.now = now
+	assert(!s.busy, "an answer in the middle of something else")
+	s.now, s.busy = now, true
+	defer s.busy = false
 	c := &s.conns[t.user.slot]
 	if gen_of(s, c) != t.user.gen && !planted(s, .Answer_For_A_Stranger) || c.state == .Free || !c.waiting { return }
 	if c.turn != t.turn && !planted(s, .Answer_For_The_Next_One) && !planted(s, .Answer_For_A_Stranger) && !planted(s, .Generation_Of_One_Bit) { return }
@@ -303,18 +261,10 @@ answer :: proc(s: ^Server, now: i64, t: Ticket, r: ^Response) {
 // The next step sees to it, after what has come until now.
 stop :: proc(s: ^Server) { s.stopping = true }
 
-@(private)
-DOOR :: max(u32)   // the slot of a cancel that is for the listener
-
-is_over :: proc(s: ^Server) -> bool { return s.stopping && s.live == 0 && !s.accepting }
+is_over :: proc(s: ^Server) -> bool { return s.stopping && s.live == 0 }
 
 // next_time is when the server has to be asked again, even if nothing happens.
-next_time :: proc(s: ^Server) -> i64 {
-	t := due.next(&s.soon)
-	if !s.accepting && !s.stopping { t = min(t, s.accept_at) }
-	if s.accepting && s.stopping && !s.locking { t = min(t, s.again) }
-	return t
-}
+next_time :: proc(s: ^Server) -> i64 { return due.next(&s.soon) }
 
 @(private)
 gen_of :: proc(s: ^Server, c: ^Conn) -> u32 { return c.gen & (1 if planted(s, .Generation_Of_One_Bit) else 0xffffff) }
@@ -327,31 +277,18 @@ user :: proc(s: ^Server, c: ^Conn, kind: io.Kind) -> io.User {
 @(private)
 give :: proc(s: ^Server, id: u16) { append(&s.ops, io.Op{kind = .Give, buffer = id}) }
 
-@(private)
-accepted :: proc(s: ^Server, done: io.Completion) {
-	if .More not_in done.flags {
-		s.accepting = false
-		if planted(s, .Accept_Not_Armed_Again) && done.res >= 0 { s.accepting = true }
-	}
-	if done.res < 0 {
-		// Either this one client was gone, and the next one can come. Or there is no descriptor or no memory, and then the next
-		// accept fails at once, and the one after it. So the pause before it grows, from nothing to 50 ms. Whoever has left
-		// since it was armed has made room, and that is a reason to try again, once.
-		room := s.left_at >= s.asked_at && !planted(s, .Door_Stays_Closed)
-		s.left_at = -1
-		s.accept_at = s.now + (min(1000 << (s.refused - 1), 50_000) if s.refused > 0 && !room && !planted(s, .Accept_Goes_Round) else 0)
-		s.refused = min(s.refused + 1, 7)
-		if planted(s, .Accept_Dead_After_Too_Many) && done.res == io.TOO_MANY { s.accept_at = NEVER }
-		return
-	}
-	s.refused = 0
+// newcomer is a connection that this server gets. When there is no place for it, or the server ends, it is closed.
+newcomer :: proc(s: ^Server, now: i64, fd: i32) {
+	assert(!s.busy, "somebody comes in the middle of something else")
+	s.now, s.busy = now, true
+	defer s.busy = false
 	if len(s.free) == 0 || s.stopping {
-		append(&s.ops, io.Op{kind = .Close, fd = done.res, user = {kind = .Stray}})
+		append(&s.ops, io.Op{kind = .Close, fd = fd, user = {kind = .Stray}})
 		return
 	}
 	c := &s.conns[pop(&s.free)]
 	gen := c.gen
-	c^ = {gen = gen, fd = done.res, state = .Open, quiet = s.now}
+	c^ = {gen = gen, fd = fd, state = .Open, quiet = s.now}
 	s.live += 1
 	if !s.scarce && 4 * s.live >= 3 * s.slots {
 		// From now on those who say nothing are looked at earlier.
@@ -720,7 +657,7 @@ end :: proc(s: ^Server, c: ^Conn) {
 cancel :: proc(s: ^Server, c: ^Conn, target: io.User) {
 	append(&s.ops, io.Op{kind = .Cancel, fd = c.fd, user = user(s, c, .Cancel), target = target})
 	c.flying += {.Cancel}
-	if !planted(s, .Canceled_Without_A_Pause) { c.again = s.now + AGAIN }
+	c.again = s.now + AGAIN
 }
 
 // ending waits until the kernel has let go of everything. Only then the descriptor is closed and the slot is free: until a
@@ -758,9 +695,7 @@ release :: proc(s: ^Server, c: ^Conn) {
 	gen := c.gen
 	c^ = {gen = gen + 1}
 	s.live -= 1
+	s.gone += 1
 	if 8 * s.live < 5 * s.slots { s.scarce = false }
-	// There is a descriptor again.
-	s.left_at = s.now
-	if !planted(s, .Door_Stays_Closed) && s.accept_at != NEVER { s.accept_at = 0 }
 	append(&s.free, user(s, c, .None).slot)
 }

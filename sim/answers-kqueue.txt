@@ -1,62 +1,88 @@
-data, more, end	5	Recv1 8 bytes; Recv1 0, ended
-data and end at once	5	Recv1 5 bytes; Recv1 0, ended
-armed after everything	5	Recv1 5 bytes; Recv1 0, ended
-again after the end	5	Recv1 0, ended; Recv2 0, ended
-no buffer	5	Recv1 -105, ended
-more than the buffers	5	Recv1 128 bytes; Recv1 -105, ended; Recv2 22 bytes
-reset, nothing before	5	Recv1 -104, ended
-reset after data	5	Recv1 5 bytes; Recv1 -104, ended
-reset right after data	100	Recv1 5 bytes; Recv1 -104, ended
-reset before it is armed	5	Recv1 5 bytes; Recv1 -104, ended; Recv2 0, ended
-asked again after a reset	100	Recv1 5 bytes; Recv1 -104, ended; Cancel1 -2; Recv2 0, ended
-cancel	5	Cancel1 0; Recv1 -125, ended
-cancel nothing	5	Cancel1 -2
-cancel while data comes	5	Cancel1 0; Recv1 -125, ended; Recv2 5 bytes
-cancel with the receive	5	Cancel1 0; Recv1 -125, ended; Recv2 5 bytes
-cancel everything	5	Send1 taken; Cancel2 0; Recv1 -125, ended
-send	5	Send1 taken; [client has 5, Open]
-send after the client's end	5	Send1 taken; [client has 5, Open]
-send after a reset	5	Send1 -32; Send2 -32
-send after shutdown	5	Shutdown1 0; Send1 -32; [client has 0, End]
-send and shutdown at once	5	Send1 taken; Shutdown1 0; [client has 5, End]
-shutdown after a reset	5	Shutdown1 -107
-close	5	Close1 0; [client has 0, End]
-close with a receive armed	5	Recv1 -125, ended; Close1 0; [client has 0, End]; Cancel1 -2; [client has 0, End]
-close with unread data	5	Close1 0; [client has 0, Reset]
-answer, close, unread data	5	Send1 taken; Close1 0; [client has 5, Reset]
-data after the close	5	Send1 taken; Close1 0; [client has 5, Reset]
-shutdown and close at once	25	Shutdown1 0; Close1 0; [client has 0, End]
-how much is unread	5	Unread1 5; Recv1 5 bytes; Unread2 0
-unread, and the end behind it	5	Unread1 5
-unread after a reset	5	Unread1 5
-unread while it comes	24	Unread1 0; Recv1 64 bytes; Recv1 -105, ended
+data, more, end	25	Recv1 8 bytes; Recv1 0, ended
+data and end at once	25	Recv1 5 bytes; Recv1 0, ended
+armed after everything	25	Recv1 5 bytes; Recv1 0, ended
+again after the end	25	Recv1 0, ended; Recv2 0, ended
+no buffer	25	Recv1 -105, ended
+more than the buffers	25	Recv1 128 bytes; Recv1 -105, ended; Recv2 22 bytes
+reset, nothing before	25	Recv1 -104, ended
+reset after data	25	Recv1 5 bytes; Recv1 -104, ended
+reset right after data	766	Recv1 5 bytes; Recv1 -104, ended
+reset before it is armed	25	Recv1 5 bytes; Recv1 -104, ended; Recv2 0, ended
+asked again after a reset	766	Recv1 5 bytes; Recv1 -104, ended; Cancel1 -2; Recv2 0, ended
+cancel	25	Cancel1 0; Recv1 -125, ended
+cancel nothing	25	Cancel1 -2
+cancel while data comes	25	Cancel1 0; Recv1 -125, ended; Recv2 5 bytes
+cancel with the receive	25	Cancel1 0; Recv1 -125, ended; Recv2 5 bytes
+cancel everything	25	Send1 taken; Cancel2 0; Recv1 -125, ended
+send	25	Send1 taken; [client has 5, Open]
+send after the client's end	25	Send1 taken; [client has 5, Open]
+send after a reset	25	Send1 -32; Send2 -32
+send after shutdown	25	Shutdown1 0; Send1 -32; [client has 0, End]
+send and shutdown at once	25	Send1 taken; Shutdown1 0; [client has 5, End]
+shutdown after a reset	25	Shutdown1 -107
+close	25	Close1 0; [client has 0, End]
+close with a receive armed	25	Recv1 -125, ended; Close1 0; [client has 0, End]; Cancel1 -2; [client has 0, End]
+close with unread data	25	Close1 0; [client has 0, Reset]
+answer, close, unread data	25	Send1 taken; Close1 0; [client has 5, Reset]
+data after the close	25	Send1 taken; Close1 0; [client has 5, Reset]
+shutdown and close at once	191	Shutdown1 0; Close1 0; [client has 0, End]
+how much is unread	25	Unread1 5; Recv1 5 bytes; Unread2 0
+unread, and the end behind it	25	Unread1 5
+unread after a reset	25	Unread1 5
+unread while it comes	190	Unread1 0; Recv1 64 bytes; Recv1 -105, ended
 unread while it comes	1	Unread1 150; Recv1 64 bytes; Recv1 -105, ended
-armed and unread at once	5	Unread1 150; Recv1 150 bytes
-unread after a reset, no data	5	Unread1 -104; Unread2 -104
-unread, nobody has said that it is gone	25	Recv1 5 bytes; Recv1 -104, ended; Unread1 0
-nothing is untaken	5	Send1 taken; Untaken1 0
-both ways, a receive waits	5	Shutdown1 0; Recv1 0, ended; [client has 0, End]
-both ways, unread data	5	Shutdown1 0; Recv1 0, ended
-both ways, a send waits	5	Shutdown1 0; Send1 -32
-both ways after a reset	25	Recv1 5 bytes; Recv1 -104, ended; Shutdown1 -107
-one way, then both	5	Shutdown1 0; Shutdown2 -107; Recv1 0, ended
-a send that does not wait	5	Send1 taken; [client has 5, Open]
-a send that would have to wait	5	Send1 -11
+armed and unread at once	25	Unread1 150; Recv1 150 bytes
+unread after a reset, no data	25	Unread1 -104; Unread2 -104
+unread, nobody has said that it is gone	191	Recv1 5 bytes; Recv1 -104, ended; Unread1 0
+nothing is untaken	25	Send1 taken; Untaken1 0
+both ways, a receive waits	25	Shutdown1 0; Recv1 0, ended; [client has 0, End]
+both ways, unread data	25	Shutdown1 0; Recv1 0, ended
+both ways, a send waits	25	Shutdown1 0; Send1 -32
+both ways after a reset	191	Recv1 5 bytes; Recv1 -104, ended; Shutdown1 -107
+data, and both ways at once	666	Shutdown1 0; Recv1 0, ended; Shutdown2 -107
+data, a reset, both ways at once	60	Shutdown1 -107; Recv1 5 bytes; Recv1 -104, ended; Shutdown2 -107
+data, a reset, both ways at once	509	Shutdown1 0; Recv1 -104, ended; Shutdown2 -107
+data, a reset, both ways at once	97	Shutdown1 0; Recv1 0, ended; Shutdown2 -107
+one way, then both	25	Shutdown1 0; Shutdown2 -107; Recv1 0, ended
+a send that does not wait	25	Send1 taken; [client has 5, Open]
+a send that would have to wait	25	Send1 -11
+waits, is canceled, asks again	20	Cancel1 0; Send1 -125; Send2 -11
 waits, is canceled, asks again	5	Cancel1 0; Send1 -125; Send2 taken
-accept, one comes	5	Accept1 somebody
-accept, one is there	5	Accept1 somebody
-accept, two come	5	Accept1 somebody; Accept1 somebody
-accept, two are there	5	Accept1 somebody; Accept1 somebody
-accept, gone before	5	Accept1 somebody; Recv2 -104, ended
-accept, gone with data	5	Accept1 somebody; Recv2 5 bytes; Recv2 -104, ended
-no descriptor, nobody comes	5	
-no descriptor, one is there	5	Accept1 -24, ended
-one descriptor, two come	5	Accept1 somebody; Accept1 -24, ended
-one descriptor, two are there	5	Accept1 somebody; Accept1 -24, ended
-no more, nobody comes	5	Cancel1 0; Accept1 -125, ended
-no more, while one comes	25	Cancel1 0; Accept1 -125, ended
-no more, at once	25	Cancel1 0; Accept1 -125, ended
-data, and both ways at once	500	Shutdown1 0; Recv1 0, ended; Shutdown2 -107
-data, a reset, both ways at once	27	Shutdown1 -107; Recv1 5 bytes; Recv1 -104, ended; Shutdown2 -107
-data, a reset, both ways at once	452	Shutdown1 0; Recv1 -104, ended; Shutdown2 -107
-data, a reset, both ways at once	21	Shutdown1 0; Recv1 0, ended; Shutdown2 -107
+accept, one comes	25	Accept1 somebody
+accept, one is there	25	Accept1 somebody
+accept, two come	25	Accept1 somebody; Accept1 somebody
+accept, two are there	25	Accept1 somebody; Accept1 somebody
+accept, gone before	25	Accept1 somebody; Recv2 -104, ended
+accept, gone with data	25	Accept1 somebody; Recv2 5 bytes; Recv2 -104, ended
+no descriptor, nobody comes	25	
+no descriptor, one is there	25	Accept1 -24, ended
+one descriptor, two come	25	Accept1 somebody; Accept1 -24, ended
+one descriptor, two are there	25	Accept1 somebody; Accept1 -24, ended
+no more, nobody comes	25	Cancel1 0; Accept1 -125, ended
+no more, while one comes	191	Cancel1 0; Accept1 -125, ended
+no more, at once	191	Cancel1 0; Accept1 -125, ended
+wait, something comes	20	Wait1 ready
+wait, it is there	20	Wait1 ready
+wait, the end comes	20	Wait1 ready
+wait, a reset comes	20	Wait1 ready
+wait again, nobody has read	20	Wait1 ready; Wait2 ready
+wait again, it was read	20	Wait1 ready; [taken]; Wait2 ready
+wait to write, there is room	20	Wait1 ready
+wait to write, no room	20	; [client has some, Open]; Wait1 ready
+wait to write, a reset comes	20	Wait1 ready
+wait to write, the end comes	20	Wait1 ready
+wait, taken back	20	Wait1 -125
+wait, taken back at once	166	Wait1 -125
+wait, taken back while it comes	166	Wait1 -125
+nothing to take back	20	Unwait1 -2
+wait for what is closed	20	Wait1 -9
+wait, taken back and closed	20	Wait1 -125; [client has 0, End]
+two ways at once	20	Wait1 ready; Wait2 ready
+two ways, one is told	20	Wait1 ready; Wait2 ready; [client has some, Open]
+two ways, one is taken back	20	Wait1 -125; Wait2 ready; [client has some, Open]
+watch	20	Wait1 ready, more; [taken]; Wait1 ready, more
+watch, taken back	20	Wait1 ready, more; Wait1 -125
+watch, and wait to write	20	; [client has some, Open]; Wait2 ready; Wait1 ready, more; [taken]
+the number is somebody else's	20	Accept1 somebody; Wait1 ready; Accept1 somebody; Wait2 ready
+a file	20	Wait1 ready
+a file to write	20	Wait1 ready

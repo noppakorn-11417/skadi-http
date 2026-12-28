@@ -60,7 +60,6 @@ Kernel :: struct {
 	free: [dynamic]u16,
 	recv: []io.User,            // of each descriptor
 	sends: [dynamic]io.Completion,
-	accept: io.User,
 }
 
 main :: proc() {
@@ -97,7 +96,7 @@ main :: proc() {
 	}
 	cache: blocks.Cache                          // as serve.odin does it
 	blocks.make_cache(&cache, memory)
-	core.make_server(&s, config, 1000, blocks.allocator(&cache), &names, {transmute(simd.u8x16)low, transmute(simd.u8x16)high})
+	core.make_server(&s, config, blocks.allocator(&cache), &names, {transmute(simd.u8x16)low, transmute(simd.u8x16)high})
 	s.date = FIXED_DATE
 
 	k: Kernel
@@ -113,18 +112,15 @@ main :: proc() {
 		for op in s.ops {
 			#partial switch op.kind {
 			case .Give:   append(&k.free, op.buffer)
-			case .Accept: k.accept = op.user
 			case .Recv:   k.recv[op.fd] = op.user
 			case .Send:   append(&k.sends, io.Completion{user = op.user, res = i32(len(op.data))})
-			case .Shutdown, .Close, .Cancel, .Unread, .Untaken: fmt.panicf("unexpected %v on %d", op.kind, op.fd)
+			case: fmt.panicf("unexpected %v on %d", op.kind, op.fd)
 			}
 		}
 		clear(&s.ops)
 	}
 	core.step(&s, now, nil); drain(&s, &k)
-	for i in 1 ..= conns {
-		core.step(&s, now, {{user = k.accept, res = i32(i), flags = {.More}}}); drain(&s, &k)
-	}
+	for i in 1 ..= conns { core.newcomer(&s, now, i32(i)); drain(&s, &k) }
 
 	order := make([]i32, conns)
 	for i in 0 ..< conns { order[i] = i32(i + 1) }

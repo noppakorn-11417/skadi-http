@@ -47,17 +47,41 @@ when !PRETENDED {
 		_, _ = kqueue.kevent(kqueue.KQ(poll), ev[:1 if watched else 2], nil, nil)
 	}
 
+	// sys_listen is for the descriptors of others. Whoever wants to hear a thing once is not told again before he asks. What stays is said
+	// each time that somebody looks and it is still so. Here those who read and those who write are two things.
+	//
+	// kqueue says nothing about a file that was read to its end, and so whoever waits for one would wait for ever. epoll does not take a file
+	// at all, and here it is the same.
 	@(private)
-	sys_wait :: proc(e: ^Engine, at_most: i64) -> bool {
+	sys_listen :: proc(poll, fd: i32, has, want: [2]Mode, _: bool) -> int {
+		about: posix.stat_t
+		if posix.fstat(raw(fd), &about) == .OK && posix.S_ISREG(about.st_mode) { return NEVER_WAITS }
+		for filter, i in ([2]kqueue.Filter{.Read, .Write}) {
+			if want[i] == has[i] { continue }
+			ev := [1]kqueue.KEvent{{ident = uintptr(fd), filter = filter, flags = {.Delete} if want[i] == .No else {.Add, .One_Shot} if want[i] == .Once else {.Add}}}
+			_, err := kqueue.kevent(kqueue.KQ(poll), ev[:], nil, nil)
+			if err != nil && want[i] != .No { return said(-1) }
+		}
+		return 0
+	}
+	@(private) sys_forget :: proc(poll, fd: i32, has: [2]Mode) { sys_listen(poll, fd, has, {}, true) }
+
+	// is_ready asks whether something can be read, or written, at this moment.
+	is_ready :: proc(fd: i32, out: bool) -> bool {
+		p := posix.pollfd{fd = raw(fd), events = {.OUT} if out else {.IN}}
+		return posix.poll(&p, 1, 0) > 0
+	}
+
+	@(private)
+	sys_wait :: proc(e: ^Engine, at_most: i64) {
 		events: [256]kqueue.KEvent = ---
 		t := posix.timespec{posix.time_t(at_most / 1_000_000), c.long(at_most % 1_000_000 * 1000)}
 		n, err := kqueue.kevent(kqueue.KQ(e.poll), nil, events[:], &t)
-		if err != nil { return false }
+		if err != nil { return }
 		for ev in events[:n] {
 			if ev.filter == .User { e.rung = true; continue }
 			happened(e, i32(ev.ident), ev.filter == .Read, ev.filter == .Write, .EOF in ev.flags)
 		}
-		return true
 	}
 
 	@(private)

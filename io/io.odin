@@ -14,8 +14,11 @@ Kind :: enum u8 {
 	Cancel,     // ends the request `target`, or every request for the descriptor when there is no target. io_uring looks for it in
 	            // a list that can be very long, so it is for what happens rarely
 	Close,
-	Bell,       // another thread has something for this one. Only ../loop hears it
+	Bell,       // another thread has something for this one. Only ../engine hears it
 	Stray,      // the close of a connection for which there was no room. Only the user data says so
+	Wait,       // for a descriptor that is not a client's: something can be read, or with `out` written. The one who has asked does the
+	            // reading. With `stays` it may be said each time that it is so, until a completion comes without More
+	Unwait,     // ends the wait `target`. The completion of that one says so
 }
 
 // User comes back with every completion. The generation says which connection the slot had when the request was made.
@@ -34,6 +37,8 @@ Op :: struct {
 	data:   []u8,
 	now:    bool,      // a send that does not wait for room: without any it fails with AGAIN
 	both:   bool,
+	out:    bool,
+	stays:  bool,
 }
 
 Flag  :: enum u8 { More, Buffer }

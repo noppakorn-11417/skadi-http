@@ -5,7 +5,7 @@ import "core:fmt"
 import "core:strings"
 import io "../../io"
 
-Ask     :: struct { kind: io.Kind, name: u32, size: int, target: io.Kind, of: u32, now, both: bool }   // the server wants something
+Ask     :: struct { kind: io.Kind, name: u32, size: int, target: io.Kind, of: u32, now, both, out, stays: bool }   // the server wants something
 Write   :: struct { size: int }                                                       // the client sends
 End     :: struct {}                                                                  // and sends nothing more
 Break   :: struct {}                                                                  // it is gone, with a reset
@@ -16,10 +16,12 @@ Buffers :: struct { count: int }
 Fill    :: struct {}                                                                  // the server sends until there is no room for a single byte
 Come    :: struct {}                                                                  // somebody connects. This and what follows only with `door`
 Room    :: struct { count: int }                                                      // so many descriptors are free from now on
-Step    :: union { Ask, Write, End, Break, Read, Quiet, Now, Buffers, Fill, Come, Room }
+Take    :: struct {}                                                                  // the server reads what is there by itself, with calls of its own
+Gone    :: struct {}                                                                  // and closes the descriptor by itself
+Step    :: union { Ask, Write, End, Break, Read, Quiet, Now, Buffers, Fill, Come, Room, Take, Gone }
 
-// With `door` nobody is there at first, and a request for a connection is for the one that came in last.
-Script :: struct { name: string, steps: []Step, small, door: bool, times: int }
+// With `door` nobody is there at first, and a request for a connection is for the one that came in last. With `file` it is for a file.
+Script :: struct { name: string, steps: []Step, small, door, file: bool, times: int }
 End_Kind :: enum { Open, End, Reset }
 
 RECV :: Ask{kind = .Recv, name = 1}
@@ -31,6 +33,13 @@ NO_MORE :: Ask{kind = .Cancel, name = 1, target = .Accept, of = 1}
 UNREAD :: Ask{kind = .Unread, name = 1}
 UNTAKEN :: Ask{kind = .Untaken, name = 1}
 BOTH :: Ask{kind = .Shutdown, name = 1, both = true}
+// These are for a descriptor that is not a client's. The server is only told that it can read, or write.
+WAIT      :: Ask{kind = .Wait, name = 1}
+WAIT_2    :: Ask{kind = .Wait, name = 2}
+WRITING   :: Ask{kind = .Wait, name = 1, out = true}
+WRITING_2 :: Ask{kind = .Wait, name = 2, out = true}
+WATCH     :: Ask{kind = .Wait, name = 1, stays = true}
+TAKE_BACK :: Ask{kind = .Unwait, name = 1, target = .Wait, of = 1}
 
 ALL := []Script {
 	{name = "data, more, end",               steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Quiet{}, Write{3}, Quiet{}, End{}, Quiet{}}},
@@ -92,6 +101,31 @@ ALL := []Script {
 	{name = "no more, nobody comes",         door = true, steps = {ACCEPT, Quiet{}, NO_MORE, Quiet{}}},
 	{name = "no more, while one comes",      door = true, steps = {ACCEPT, Quiet{}, Come{}, NO_MORE, Quiet{}}, times = 500},
 	{name = "no more, at once",              door = true, steps = {Come{}, ACCEPT, NO_MORE, Quiet{}}, times = 500},
+	{name = "wait, something comes",         steps = {WAIT, Quiet{}, Write{5}, Quiet{}}},
+	{name = "wait, it is there",             steps = {Write{5}, Quiet{}, WAIT, Quiet{}}},
+	{name = "wait, the end comes",           steps = {WAIT, Quiet{}, End{}, Quiet{}}},
+	{name = "wait, a reset comes",           steps = {WAIT, Quiet{}, Break{}, Quiet{}}},
+	{name = "wait again, nobody has read",   steps = {WAIT, Quiet{}, Write{5}, Quiet{}, WAIT_2, Quiet{}}},
+	{name = "wait again, it was read",       steps = {WAIT, Quiet{}, Write{5}, Quiet{}, Take{}, WAIT_2, Quiet{}, Write{5}, Quiet{}}},
+	{name = "wait to write, there is room",  steps = {WRITING, Quiet{}}},
+	{name = "wait to write, no room",        steps = {Fill{}, WRITING, Quiet{}, Read{}, Quiet{}}, small = true},
+	{name = "wait to write, a reset comes",  steps = {Fill{}, WRITING, Quiet{}, Break{}, Quiet{}}, small = true},
+	{name = "wait to write, the end comes",  steps = {Fill{}, WRITING, Quiet{}, End{}, Quiet{}}, small = true},
+	{name = "wait, taken back",              steps = {WAIT, Quiet{}, TAKE_BACK, Quiet{}, Write{5}, Quiet{}}},
+	{name = "wait, taken back at once",      steps = {WAIT, TAKE_BACK, Quiet{}}, times = 500},
+	{name = "wait, taken back while it comes", steps = {WAIT, Quiet{}, Write{5}, TAKE_BACK, Quiet{}}, times = 500},
+	{name = "nothing to take back",          steps = {TAKE_BACK, Quiet{}}},
+	{name = "wait for what is closed",       steps = {Gone{}, WAIT, Quiet{}}},
+	{name = "wait, taken back and closed",   steps = {WAIT, Quiet{}, TAKE_BACK, Gone{}, Quiet{}, Read{}}},
+	{name = "two ways at once",              steps = {Write{5}, Quiet{}, WAIT, WRITING_2, Quiet{}}},
+	{name = "two ways, one is told",         steps = {Fill{}, WAIT, WRITING_2, Quiet{}, Write{5}, Quiet{}, Read{}, Quiet{}}, small = true},
+	{name = "two ways, one is taken back",   steps = {Fill{}, WAIT, WRITING_2, Quiet{}, TAKE_BACK, Quiet{}, Write{5}, Quiet{}, Read{}, Quiet{}}, small = true},
+	{name = "watch",                         steps = {WATCH, Quiet{}, Write{5}, Quiet{}, Take{}, Quiet{}, Write{3}, Quiet{}}},
+	{name = "watch, taken back",             steps = {WATCH, Quiet{}, Write{5}, Quiet{}, TAKE_BACK, Quiet{}}},
+	{name = "watch, and wait to write",      steps = {Fill{}, WATCH, WRITING_2, Quiet{}, Read{}, Quiet{}, Write{5}, Quiet{}, Take{}, Quiet{}}, small = true},
+	{name = "the number is somebody else's", door = true, steps = {ACCEPT, Come{}, Quiet{}, WAIT, Write{5}, Quiet{}, Gone{}, Come{}, Quiet{}, WAIT_2, Quiet{}, Write{5}, Quiet{}}},
+	{name = "a file",                        file = true, steps = {WAIT, Quiet{}}},
+	{name = "a file to write",               file = true, steps = {WRITING, Quiet{}}},
 }
 
 // write_down adds a completion to a line. How the bytes were cut does not matter, only how many came in a row.
@@ -101,6 +135,13 @@ write_down :: proc(line: ^strings.Builder, c: io.Completion) {
 	if c.user.kind == .Cancel && res >= 0 { res = 0 }   // the real one says how many
 	s := strings.to_string(line^)
 	name := fmt.tprintf("%v%d ", c.user.kind, c.user.slot)
+	if c.user.kind == .Wait {
+		// What is said again each time that somebody looks is written down once. The real one says what can be done, and not only that.
+		text := fmt.tprintf("%s%s%s", name, "ready" if res > 0 else fmt.tprint(res), ", more" if .More in c.flags else "")
+		if .More in c.flags && strings.has_suffix(s, text) { return }
+		fmt.sbprintf(line, "%s%s", "; " if len(s) > 0 else "", text)
+		return
+	}
 	if c.user.kind == .Recv && res > 0 {
 		// Bytes for the same receive go into the piece before.
 		if i := strings.last_index(s, "; "); i < 0 || true {
@@ -126,4 +167,5 @@ write_down :: proc(line: ^strings.Builder, c: io.Completion) {
 	if (c.user.kind == .Recv || c.user.kind == .Accept) && .More not_in c.flags { strings.write_string(line, ", ended") }
 }
 
-read_name :: proc(n: int, end: End_Kind) -> string { return fmt.tprintf("; [client has %d, %v]", n, end) }
+// How much goes into a kernel until nothing fits any more is no question here.
+read_name :: proc(n: int, end: End_Kind, filled := false) -> string { return fmt.tprintf("; [client has some, %v]", end) if filled else fmt.tprintf("; [client has %d, %v]", n, end) }

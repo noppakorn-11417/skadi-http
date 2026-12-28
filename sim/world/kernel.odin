@@ -10,20 +10,24 @@ import "core:fmt"
 import core "../../core"
 import io "../../io"
 
-Event_Kind :: enum u8 { Run, Wake, Connect, To_Server, End_To_Server, Reset_To_Server, To_Client, Reset_To_Client, Client, Answer, Stop }
+Event_Kind :: enum u8 { Run, Wake, Connect, To_Server, End_To_Server, Reset_To_Server, To_Client, Reset_To_Client, Client, Answer, Line, Tell, Stop }
 Event :: struct { at: i64, order: u32, kind: Event_Kind, who: i32, n: i32 }
 
-LISTENER :: 63
-FIRST_FD :: 0          // a descriptor like any other
+FDS      :: 64
+LISTENER :: FDS - 1             // of the first door. The second one is below it
+FIRST_FD :: 0                   // a descriptor like any other
 NOBODY   :: -1
+LINES    :: 1 << 20             // what is this large in `fds` is a line, and not a client: see lines.odin
 
 Flight :: struct {
 	op:      io.Op,
+	side:    int,        // the thread whose ring it is in
 	sock:    int,        // whose it is, as soon as it has begun
 	began:   bool,
 	stamp:   i32,        // so that an event for the one before in this place is not for this one
 	used:    bool,
 	planned: bool,       // there is an event for it
+	ends_at: i64,        // since when somebody wants it to end
 }
 
 Work :: struct { who: int, stamp: i32 }
@@ -33,6 +37,8 @@ Socket :: struct {
 	client:    int,
 	refs:      int,      // the descriptor, and each request that has begun
 	fd:        i32,
+	side:      int,      // the thread that has it, and its place there. -1: nobody yet
+	slot:      int,
 	// from the client
 	arrived:   int,
 	arrived_at: i64,
@@ -122,21 +128,21 @@ post :: proc(w: ^World, user: io.User, res: int, flags := io.Flags{}, buffer: u1
 		if k := socket_of(w, user.slot); k != nil && k.reset && k.told_at == 0 { k.told_at = w.now }
 	}
 	if w.telling { tell(w, "kernel  %v %s of slot %d: %s%s", user.kind, "gave" if res >= 0 else "failed", user.slot, name_of(res), "" if .More in flags || (user.kind != .Recv && user.kind != .Accept) else ", and has ended") }
-	wake(w, w.now + lag(w))
+	wake(w, w.t, w.now + lag(w))
 }
 
-// socket_of is the connection for which the server has this slot.
+// socket_of is the connection for which the server of this thread has this slot.
 socket_of :: proc(w: ^World, slot: u32) -> ^Socket {
 	if int(slot) >= len(w.server.conns) { return nil }
 	c := &w.server.conns[slot]
-	return &w.socks[w.fds[c.fd]] if c.state != .Free && w.fds[c.fd] != NOBODY else nil
+	return &w.socks[w.fds[c.fd]] if c.state != .Free && w.fds[c.fd] != NOBODY && w.fds[c.fd] < LINES else nil
 }
 
-wake :: proc(w: ^World, at: i64) {
-	soonest := max(at, w.sleeps)          // whatever comes while it does not run, it hears later
-	if soonest >= w.wake_at { return }
-	w.wake_at = soonest
-	plan(w, soonest, .Wake, 0)
+wake :: proc(w: ^World, t: ^Side, at: i64) {
+	soonest := max(at, t.sleeps)          // whatever comes while it does not run, it hears later
+	if soonest >= t.wake_at || t.over { return }
+	t.wake_at = soonest
+	plan(w, soonest, .Wake, t.number)
 }
 
 name_of :: proc(res: int) -> string {
@@ -173,24 +179,47 @@ judge_the_request :: proc(w: ^World, op: io.Op) -> bool {
 		}
 		w.owner[id] = .Ring
 		// The kernel may write into it from now on.
-		b := core.buffer_of(&w.server, op.buffer)
+		b := core.buffer_of(w.server, op.buffer)
 		for &c in b { c = 0xcc }
 		return true
 	}
-	if has_descriptor(op) {
+	if op.kind == .Wait {
+		// Who waits for a descriptor that is closed hears that. But he may not wait for one that is a client's.
+		if op.fd < 0 || int(op.fd) >= len(w.fds) || w.fds[op.fd] >= 0 && w.fds[op.fd] < LINES && w.t.m != nil { fail(w, "somebody waits for descriptor %d, which is a client's", op.fd); return false }
+	} else if has_descriptor(op) {
 		if op.fd < 0 || int(op.fd) >= len(w.fds) || w.fds[op.fd] == NOBODY { fail(w, "the server asks for %v on descriptor %d, which is closed", op.kind, op.fd); return false }
-		if op.kind == .Close && op.user.kind == .Stray {
-			w.socks[w.fds[op.fd]].refused = true
-			if w.server.live < w.config.slots && !w.server.stopping && w.config.bug != .Slot_Free_Too_Early { fail(w, "a client is sent away, and there is room"); return false }
-			for &k in w.socks {
-				// Whoever is gone may not keep somebody else out for long, whether the kernel has said so or not.
-				if k.reset && k.accepted > 0 && !k.gone && !w.stalled && !w.server.stopping && k.last_ask <= k.reset_at {
-					if late := w.now - max(k.reset_at, k.accepted, w.scarce_at); late > w.config.knock_us + 2 * w.f.tolerance && !is_paused(w, k.fd) { fail(w, "a client is sent away, and client %d, who has been gone for %d us, has a place", k.client, late); return false }
-				}
-			}
-		}
+		if w.fds[op.fd] >= LINES { fail(w, "the server asks for %v on descriptor %d, which is no client's", op.kind, op.fd); return false }
+		if op.kind == .Close && op.user.kind == .Stray && w.bug.core != .Slot_Free_Too_Early { return judge_who_is_sent_away(w, w.fds[op.fd]) }
+		if op.kind == .Close { somebody_follows(w) }
 	}
 	return w.failure == ""
+}
+
+// What happens at the same moment is where the mistakes are. So some come just when somebody leaves.
+@(private)
+somebody_follows :: proc(w: ^World) {
+	for &c, i in w.clients {
+		if c.follows == 0 || c.state != .Coming { continue }
+		c.follows -= 1
+		if c.follows == 0 { plan(w, w.now + (0 if w.c.small else i64(pick(&w.c, 3))), .Connect, i) }
+	}
+}
+
+@(private)
+judge_who_is_sent_away :: proc(w: ^World, sock: int) -> bool {
+	w.socks[sock].refused = true
+	if w.stopped_at > 0 { return true }
+	if w.server.live < w.config.slots { fail(w, "a client is sent away, and there is room"); return false }
+	for &t in w.sides[:w.f.threads] {
+		if late := w.now - t.room_since; w.members[t.number].load < w.config.slots && t.room_since < w.now && late > w.f.tolerance && !w.stalled { fail(w, "a client is sent away, and thread %d has had room for %d us", t.number, late); return false }
+	}
+	for &k in w.socks {
+		// Whoever is gone may not keep somebody else out for long, whether the kernel has said so or not.
+		if k.reset && k.accepted > 0 && k.side == w.t.number && !k.gone && !w.stalled && k.last_ask <= k.reset_at {
+			if late := w.now - max(k.reset_at, k.accepted, w.scarce_at); late > w.config.knock_us + 2 * w.f.tolerance && !is_paused(w, k.fd) { fail(w, "a client is sent away, and client %d, who has been gone for %d us, has a place", k.client, late); return false }
+		}
+	}
+	return true
 }
 
 tell_request :: proc(w: ^World, op: io.Op) {
@@ -210,17 +239,18 @@ submit :: proc(w: ^World, op: io.Op) {
 	for &f, k in w.flights {
 		if !f.used { if i < 0 { i = k }; continue }
 		// A completion says only this name, so nobody could tell the two apart.
-		if f.op.user == op.user && op.user.kind != .Stray { fail(w, "the server asks for %v on slot %d a second time, and the first is on the way", op.user.kind, op.user.slot); return }
+		if f.op.user == op.user && op.user.kind != .Stray && f.side == w.t.number { fail(w, "the server asks for %v on slot %d a second time, and the first is on the way", op.user.kind, op.user.slot); return }
 	}
 	if i < 0 { append(&w.flights, Flight{}); i = len(w.flights) - 1 }
 	f := &w.flights[i]
-	f^ = {op = op, sock = NOBODY, stamp = f.stamp + 1, used = true, planned = true}
+	f^ = {op = op, side = w.t.number, sock = NOBODY, stamp = f.stamp + 1, used = true, planned = true}
 	if w.telling { tell_request(w, op) }
+	if op.kind == .Unwait { for &x in w.flights { if x.used && x.side == f.side && x.op.user == op.target && x.ends_at == 0 { x.ends_at = w.now } } }
 	plan(w, w.now + lag(w), .Run, i, int(f.stamp))
 }
 
 // has_descriptor: a cancel with a target finds it by its name, also when the descriptor is closed already.
-has_descriptor :: proc(op: io.Op) -> bool { return op.fd != LISTENER && !(op.kind == .Cancel && op.target != {}) }
+has_descriptor :: proc(op: io.Op) -> bool { return op.fd <= LISTENER - MOST_DOORS && !((op.kind == .Cancel || op.kind == .Unwait) && op.target != {}) }
 
 // is_paused: more of this client is there than anybody wants now, and as long as it is not read the kernel does not say what comes behind it.
 is_paused :: proc(w: ^World, fd: i32) -> bool {
@@ -232,7 +262,7 @@ is_paused :: proc(w: ^World, fd: i32) -> bool {
 poke :: proc(w: ^World, sock: int, kind: io.Kind) {
 	if w.f.by_ready { news(w, sock, kind); return }
 	for &f, i in w.flights {
-		if f.used && !f.planned && f.sock == sock && f.op.kind == kind { go_again(w, i) }
+		if f.used && !f.planned && f.sock == sock && (f.op.kind == kind || f.op.kind == .Wait && f.op.out == (kind == .Send)) { go_again(w, i) }
 	}
 }
 
@@ -243,8 +273,9 @@ go_again :: proc(w: ^World, i: int) {
 	f := &w.flights[i]
 	f.planned = true
 	if w.f.per_call == 0 { plan(w, w.now + lag(w), .Run, i, int(f.stamp)); return }
-	append(&w.works, Work{i, f.stamp})
-	wake(w, w.now + lag(w))
+	t := &w.sides[f.side]
+	append(&t.works, Work{i, f.stamp})
+	wake(w, t, w.now + lag(w))
 }
 
 retire :: proc(w: ^World, f: ^Flight) {
@@ -253,6 +284,7 @@ retire :: proc(w: ^World, f: ^Flight) {
 }
 
 let_go :: proc(w: ^World, sock: int) {
+	if sock >= LINES { w.lines[sock - LINES].refs -= 1; return }
 	s := &w.socks[sock]
 	s.refs -= 1
 	if s.refs > 0 || s.gone { return }
@@ -311,14 +343,20 @@ some :: proc(w: ^World, n, percent: int) -> int {
 	return 1 + pick(&w.c, n - 1)
 }
 
-// free_fd is the lowest number that nobody has, as Linux gives it.
-free_fd :: proc(w: ^World) -> int {
-	for n in FIRST_FD ..< FIRST_FD + w.f.descriptors { if w.fds[n] == NOBODY { return n } }
-	return -1
+// free_fd is the lowest number that nobody has, as Linux gives it. Only so many clients can have one. A line always gets one, so that nobody
+// has to say who has kept a client out.
+free_fd :: proc(w: ^World, for_a_line := false) -> int {
+	first, clients := -1, 0
+	for x, n in w.fds[:LISTENER - MOST_DOORS + 1] {
+		if x == NOBODY { if first < 0 { first = n } } else if x < LINES { clients += 1 }
+	}
+	return first if for_a_line || clients < w.f.descriptors else -1
 }
 
 // run_flight lets one request go as far as it can now.
 run_flight :: proc(w: ^World, i: int) {
+	was := enter(w, w.flights[i].side)
+	defer enter(w, was)
 	f := &w.flights[i]
 	f.planned = false
 	op := f.op
@@ -330,15 +368,32 @@ run_flight :: proc(w: ^World, i: int) {
 			// is what happens.
 			if w.fds[op.fd] == NOBODY { post(w, op.user, io.BAD); retire(w, f); return }
 			f.sock = w.fds[op.fd]
-			w.socks[f.sock].refs += 1
+			(&w.lines[f.sock - LINES].refs if f.sock >= LINES else &w.socks[f.sock].refs)^ += 1
 			// A receive that is armed anew looks at the socket. Only one that was armed before can be deaf.
 			if op.kind == .Recv { w.socks[f.sock].deaf = false }
 		}
 	}
 	switch op.kind {
 	case .None, .Give, .Stray, .Bell:
+	case .Wait:
+		// It says one thing, and then it is over. Whoever wants to hear more asks again.
+		in_, out, hup := state(w, f.sock)
+		if (out if op.out else in_) || hup { post(w, op.user, 1); retire(w, f) } else if refuses(w, f.sock) { post(w, op.user, io.NO_MEMORY); retire(w, f) }
+	case .Unwait:
+		// What has ended well says so by the last word of the other one, and not with one of its own.
+		res := io.NOT_FOUND
+		for &x in w.flights {
+			if !x.used || !x.began || x.side != f.side || x.op.user != op.target { continue }
+			if res = io.ALREADY; x.planned && chance(&w.c, w.f.busy) { x.ends_at = w.now; break }
+			post(w, x.op.user, io.CANCELED)
+			retire(w, &x)
+			res = 0
+			break
+		}
+		if res < 0 { post(w, op.user, res) }
+		retire(w, f)
 	case .Accept:
-		fd, nobody := let_in(w)
+		fd, nobody := let_in(w, LISTENER - int(op.fd))
 		if nobody { return }
 		if fd < 0 || chance(&w.c, w.f.end_accept) { post(w, op.user, fd); retire(w, f); return }
 		post(w, op.user, fd, {.More})
@@ -356,7 +411,7 @@ run_flight :: proc(w: ^World, i: int) {
 			// Where it lies is said by the same count that the real ring uses.
 			said := io.filled(&w.pieces[id], n, full) if w.f.dense else 0
 			w.owner[id] = .Queue
-			copy(core.buffer_of(&w.server, id)[from:], w.clients[s.client].wire[s.read:][:n])
+			copy(core.buffer_of(w.server, id)[from:], w.clients[s.client].wire[s.read:][:n])
 			s.read += n
 			// There is room again for what the client wants to send.
 			look(w, s.client)
@@ -379,7 +434,7 @@ run_flight :: proc(w: ^World, i: int) {
 			retire(w, f)
 		}
 	case .Send:
-		n, full := put_out(w, f.sock, int(op.user.slot), op.data, fresh)
+		n, full := put_out(w, f.sock, op.data, fresh)
 		if full && !op.now { return }
 		post(w, op.user, n if !full else io.AGAIN)
 		retire(w, f)
@@ -404,7 +459,7 @@ run_flight :: proc(w: ^World, i: int) {
 		found, busy := 0, 0
 		hits: [16]int
 		for &x, k in w.flights {
-			if !x.used || !x.began || k == i || found == len(hits) { continue }
+			if !x.used || !x.began || k == i || found == len(hits) || x.side != f.side { continue }
 			if op.target != {} ? x.op.user != op.target : x.sock != f.sock || x.op.kind == .Close { continue }
 			// What is about to happen may be past stopping. The manual: it will end "either successfully, or interrupted".
 			if x.planned && chance(&w.c, w.f.busy) {
@@ -424,14 +479,15 @@ run_flight :: proc(w: ^World, i: int) {
 }
 
 // let_in is an accept. When `nobody` is there it has to wait.
-let_in :: proc(w: ^World) -> (res: int, nobody: bool) {
+let_in :: proc(w: ^World, door: int) -> (res: int, nobody: bool) {
+	backlog := &w.backlogs[door]
 	// Without a descriptor or memory it fails before it looks whether anybody is there.
 	if w.now >= w.f.short_from && w.now < w.f.short_to { return w.f.short_of, false }
 	fd := free_fd(w)
-	if fd < 0 && !(w.f.mac && len(w.backlog) == 0) { return io.TOO_MANY, false }
-	if len(w.backlog) == 0 { return 0, true }
-	sock := w.backlog[0]
-	ordered_remove(&w.backlog, 0)
+	if fd < 0 && !(w.f.mac && len(backlog) == 0) { return io.TOO_MANY, false }
+	if len(backlog) == 0 { return 0, true }
+	sock := backlog[0]
+	ordered_remove(backlog, 0)
 	s := &w.socks[sock]
 	if s.reset && chance(&w.c, w.f.aborted) { s.gone, s.gone_at = true, w.now; return io.ABORTED, false }
 	// Whoever waits outside comes in as soon as there is a descriptor.
@@ -449,7 +505,7 @@ has_room :: proc(w: ^World, s: ^Socket) -> bool {
 
 // put_out is a send: how many bytes the kernel has taken, or why not. When its buffer is `full` it has to wait. A `fresh` one takes
 // whatever room there is.
-put_out :: proc(w: ^World, sock, slot: int, data: []u8, fresh := true) -> (res: int, full: bool) {
+put_out :: proc(w: ^World, sock: int, data: []u8, fresh := true) -> (res: int, full: bool) {
 	s := &w.socks[sock]
 	if s.reset { res = io.PIPE if s.told || w.f.mac else io.RESET; s.told = true; if w.f.by_ready && s.told_at == 0 { s.told_at = w.now }; return res, false }
 	if s.shut { return io.PIPE, false }

@@ -3,20 +3,22 @@ package world
 import "core:fmt"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 import core "../../core"
+import crew "../../crew"
 import h1 "../../h1"
-import io "../../io"
 
 // The app of these worlds. Every answer has something in it that only this request can get, so a client sees when it gets the answer of
 // somebody else.
 //
 //	GET  /now/<id>           an answer at once: now <id>
-//	GET  /wait/<us>/<id>     an answer that comes so many microseconds later: wait <id>
+//	GET  /wait/<us>/<id>     an answer that somebody gives so many microseconds later: wait <id>
+//	GET  /ask/<us>/<id>      the database of this thread knows the answer, and takes so long: ask <id>
 //	GET  /big/<size>/<id>    a body of this size, made while it is sent. With an even id it lies in memory and stays there
 //	POST /echo               the body, as it came
 
 Asked  :: struct { ticket: core.Ticket, id: u32, wait: i64 }
-Letter :: struct { ticket: core.Ticket, id: u32, at: i64 }
+Letter :: struct { ticket: core.Ticket, id: u32, at: i64, given: bool }
 
 app :: proc(q: ^core.Request, r: ^core.Response) {
 	word :: proc(rest: ^string) -> string {
@@ -28,13 +30,19 @@ app :: proc(q: ^core.Request, r: ^core.Response) {
 		return s[:i]
 	}
 	number :: proc(s: string) -> int { x, ok := strconv.parse_int(s, 10); return x if ok else -1 }
+	w := here
 	rest := h1.path(q)
+	// Whoever is called may answer somebody else, too. That is one of this server, or of another thread.
+	if len(w.parked) > 0 { answer_the_parked(w) }
 	switch word(&rest) {
 	case "now":  r.body = transmute([]u8)fmt.tprintf("now %d", number(word(&rest)))      // this memory is gone after the answer
 	case "echo": r.body = q.body
 	case "wait":
 		wait, id := i64(number(word(&rest))), u32(number(word(&rest)))
-		append(&here.asked, Asked{core.later(r), id, wait})
+		append(&w.asked, Asked{core.later(r), id, wait})
+	case "ask":
+		takes, id := i64(number(word(&rest))), u32(number(word(&rest)))
+		ask_database(w, core.later(r), id, takes)
 	case "big":
 		r.size = number(word(&rest))
 		r.from = rawptr(uintptr(number(word(&rest))))
@@ -64,24 +72,65 @@ stays :: proc(p: []u8) -> bool {
 // big_byte is the byte at one place of a large answer.
 big_byte :: #force_inline proc "contextless" (id: u32, at: int) -> u8 { return u8(33 + (u32(at) * 7 + u32(at) >> 5 + id * 31) % 90) }
 
-// asked: whoever said that his answer comes later gets it when its time has come.
+microseconds :: #force_inline proc "contextless" (us: i64) -> time.Duration { return time.Duration(us * 1000) }
+
+// send_letters: whoever has said that his answer comes later gets it when its time has come.
 send_letters :: proc(w: ^World) {
-	for a in w.asked { plan(w, w.now + a.wait + lag(w), .Answer, len(w.tickets)); append(&w.tickets, Letter{a.ticket, a.id, w.now + a.wait}) }
+	for a in w.asked { plan(w, w.now + a.wait + lag(w), .Answer, len(w.tickets)); append(&w.tickets, Letter{a.ticket, a.id, w.now + a.wait, false}) }
 	clear(&w.asked)
 }
 
-// read_letters gives them to the server, before anything else.
-read_letters :: proc(w: ^World) {
-	for x in w.letters {
-		if k := socket_of(w, x.ticket.user.slot); k != nil { k.last_ask = w.now }
-		if late := w.now - x.at; late < 0 || late > w.f.tolerance && !w.stalled { fail(w, "an answer comes %d us after its time", late) }
-		text: [32]u8
-		r := core.Response{status = 200, body = transmute([]u8)fmt.bprintf(text[:], "wait %d", x.id)}
-		core.answer(&w.server, w.now, x.ticket, &r)
-		// Whoever answers twice does nothing the second time.
-		if chance(&w.c, 12) { core.answer(&w.server, w.now, x.ticket, &r) }
+// answer_it: the time of an answer has come. Mostly another thread gives it, which has no loop of its own. But sometimes the handler of
+// another request does it, or somebody who is called by a loop, whoever comes first. When nobody comes, it is the other thread after all.
+answer_it :: proc(w: ^World, i: int) {
+	x := &w.tickets[i]
+	if x.given { return }
+	if late := w.now - x.at; late < 0 { fail(w, "an answer is given %d us before its time", -late); return }
+	for p, k in w.parked {
+		if p != i { continue }
+		ordered_remove(&w.parked, k)
+		x.given = true
+		give_answer(w, x.ticket, x.id, "wait")
+		return
 	}
-	clear(&w.letters)
+	if pick(&w.c, 3) == 1 {
+		append(&w.parked, i)
+		plan(w, w.now + (300 if w.c.small else i64(pick(&w.c, 2000))), .Answer, i)
+		return
+	}
+	x.given = true
+	give_answer(w, x.ticket, x.id, "wait")
 }
 
-@(private) _ :: io.NOT_FOUND
+answer_the_parked :: proc(w: ^World) {
+	for len(w.parked) > 0 { x := &w.tickets[pop(&w.parked)]; x.given = true; give_answer(w, x.ticket, x.id, "wait") }
+}
+
+// give_answer is called from anywhere: on the thread of the client, on another one, or on one that has no loop. The answer has to arrive soon.
+give_answer :: proc(w: ^World, ticket: core.Ticket, id: u32, word: string, status := 200) {
+	text: [32]u8
+	r := core.Response{status = status, type = "text/plain"}
+	if status == 200 { r.body = transmute([]u8)fmt.bprintf(text[:], "%s %d", word, id) }
+	if w.telling { tell(w, "program answers %d: %d", id, status) }
+	append(&w.letters, Letter{ticket, id, w.now, true})
+	crew.answer(ticket, r, allocator_of(&w.papers))
+	// Whoever answers twice does nothing the second time.
+	if chance(&w.c, 12) { crew.answer(ticket, r, allocator_of(&w.papers)) }
+	// Nobody may look at this any more.
+	text = 'x'
+}
+
+// letters_arrived looks whether the clients of this thread have got what was given to them.
+letters_arrived :: proc(w: ^World) {
+	n := 0
+	for x in w.letters {
+		if x.ticket.server != w.server { w.letters[n] = x; n += 1; continue }
+		c := &w.server.conns[x.ticket.user.slot]
+		if c.gen & 0xffffff == x.ticket.user.gen && c.turn == x.ticket.turn && c.waiting {
+			if late := w.now - x.at; late > w.f.tolerance && !w.stalled { fail(w, "the answer %d was given %d us ago, and its client still waits for it", x.id, late); return }
+			w.letters[n] = x
+			n += 1
+		} else if k := socket_of(w, x.ticket.user.slot); k != nil && c.gen & 0xffffff == x.ticket.user.gen { k.last_ask = max(k.last_ask, w.now) }
+	}
+	resize(&w.letters, n)
+}

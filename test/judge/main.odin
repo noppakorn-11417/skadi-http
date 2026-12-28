@@ -3,7 +3,8 @@
 //	judge <port> [ready|ring] [threads <how many>] [idle <seconds>]
 //
 //	GET  /now/<id>             now <id>
-//	GET  /wait/<us>/<id>       wait <id>, so many microseconds later and from another thread
+//	GET  /wait/<us>/<id>       wait <id>, so many microseconds later: from another thread, from the loop of this one, or over a connection
+//	                           to somebody who thinks for so long, as a database does. The id says which
 //	GET  /big/<size>/<id>      a long body
 //	POST /echo                 the body, as it came
 //	GET  /baseline11?a=1&b=2   the sum. With POST the body is a third number
@@ -13,6 +14,7 @@ package judge
 
 import "core:container/priority_queue"
 import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -32,6 +34,12 @@ main :: proc() {
 		case "idle":    n, _ := strconv.parse_int(os.args[i + 1]); config.idle = time.Duration(n) * time.Second
 		}
 	}
+	if config.threads == 0 { config.threads = os.get_processor_core_count() }
+	config.begins, config.ends = begins, ends
+	listener, _ := net.listen_tcp({net.IP4_Loopback, 0})
+	bound, _ := net.bound_endpoint(listener)
+	database = bound
+	others := thread.create_and_start_with_poly_data2(listener, config.threads, answer_the_lines)
 	priority_queue.init(&clock.queue, proc(a, b: Late) -> bool { return a.at._nsec < b.at._nsec }, priority_queue.default_swap_proc(Late))
 	t := thread.create_and_start(answer_later)
 	err := skadi.serve(config)
@@ -40,6 +48,9 @@ main :: proc() {
 	thread.join(t)
 	thread.destroy(t)
 	if err != nil { fmt.eprintln("skadi:", err); os.exit(1) }
+	thread.join(others)
+	thread.destroy(others)
+	net.close(listener)
 }
 
 handler :: proc(q: ^skadi.Request, r: ^skadi.Response) {
@@ -64,9 +75,18 @@ handler :: proc(q: ^skadi.Request, r: ^skadi.Response) {
 	case "wait":
 		if !reads { no(r, 405, "GET, HEAD"); return }
 		wait, id := number(word(&rest)), number(word(&rest))
-		sync.guard(&clock.lock)
-		priority_queue.push(&clock.queue, Late{skadi.later(r), time.time_add(time.now(), time.Duration(wait) * time.Microsecond), id})
-		sync.cond_signal(&clock.rings)
+		x := Late{skadi.later(r), time.time_add(time.now(), time.Duration(wait) * time.Microsecond), id}
+		switch id % 3 {
+		case 0:
+			sync.guard(&clock.lock)
+			priority_queue.push(&clock.queue, x)
+			sync.cond_signal(&clock.rings)
+		case 1: skadi.after(skadi.here(), time.Duration(wait) * time.Microsecond, new_clone(x), proc(x: ^Late) { answer(x^); free(x) })
+		case:
+			append(&line.waiting, x.ticket)
+			question := Question{x.at, id}
+			net.send_tcp(line.fd, ([^]u8)(&question)[:size_of(question)])
+		}
 	case "big":
 		if !reads { no(r, 405, "GET, HEAD"); return }
 		size, id := number(word(&rest)), number(word(&rest))
@@ -101,9 +121,17 @@ handler :: proc(q: ^skadi.Request, r: ^skadi.Response) {
 }
 
 Late :: struct { ticket: skadi.Ticket, at: time.Time, id: int }
+
+answer :: proc(x: Late) {
+	text: [32]u8
+	r: skadi.Response
+	skadi.text(&r, fmt.bprintf(text[:], "wait %d", x.id))
+	skadi.answer(x.ticket, r)
+}
+
 clock: struct { lock: sync.Mutex, rings: sync.Cond, queue: priority_queue.Priority_Queue(Late), over: bool }
 
-// answer_later is the thread that stands for a database.
+// answer_later is another thread.
 answer_later :: proc() {
 	sync.lock(&clock.lock)
 	defer sync.unlock(&clock.lock)
@@ -113,10 +141,64 @@ answer_later :: proc() {
 		if left := time.diff(time.now(), next.at); left > 0 { sync.cond_wait_with_timeout(&clock.rings, &clock.lock, left); continue }
 		priority_queue.pop(&clock.queue)
 		sync.unlock(&clock.lock)
-		text: [32]u8
-		r: skadi.Response
-		skadi.text(&r, fmt.bprintf(text[:], "wait %d", next.id))
-		skadi.answer(next.ticket, r)
+		answer(next)
 		sync.lock(&clock.lock)
 	}
+}
+
+// Line is the connection that each thread has to the database. The answers come in the order of the questions.
+Line     :: struct { fd: net.TCP_Socket, watch: skadi.Ref, waiting: [dynamic]skadi.Ticket, half: [size_of(Question)]u8, have: int }
+Question :: struct { at: time.Time, id: int }
+@(thread_local) line: Line
+database: net.Endpoint
+
+begins :: proc(l: ^skadi.Loop) {
+	fd, err := net.dial_tcp(database)
+	if err != nil { fmt.eprintln("the database is not there:", err); os.exit(1) }
+	net.set_blocking(fd, false)
+	line.fd = fd
+	line.watch = skadi.watch(l, fd, .In, proc(e: skadi.Event) {
+		for {
+			n, err := net.recv_tcp(line.fd, line.half[line.have:])
+			if err != nil || n <= 0 { return }
+			line.have += n
+			if line.have < len(line.half) { continue }
+			line.have = 0
+			answer({ticket = pop_front(&line.waiting), id = (^Question)(&line.half)^.id})
+		}
+	})
+}
+
+ends :: proc(l: ^skadi.Loop) {
+	skadi.take_back(l, line.watch)
+	net.close(line.fd)
+	delete(line.waiting)
+}
+
+// answer_the_lines is the database. It has a thread for each connection, and gives back every question when its time has come.
+answer_the_lines :: proc(listener: net.TCP_Socket, connections: int) {
+	threads := make([]^thread.Thread, connections)
+	defer delete(threads)
+	for &x in threads {
+		fd, _, err := net.accept_tcp(listener)
+		if err != nil { return }
+		x = thread.create_and_start_with_poly_data(fd, proc(fd: net.TCP_Socket) {
+			defer net.close(fd)
+			questions: [64]Question
+			bytes, have := ([^]u8)(&questions)[:size_of(questions)], 0
+			for {
+				n, err := net.recv_tcp(fd, bytes[have:])
+				if err != nil || n <= 0 { return }
+				have += n
+				whole := have / size_of(Question)
+				for &q in questions[:whole] {
+					if left := time.diff(time.now(), q.at); left > 0 { time.sleep(left) }
+					net.send_tcp(fd, ([^]u8)(&q)[:size_of(q)])
+				}
+				copy(bytes, bytes[whole * size_of(Question):have])
+				have -= whole * size_of(Question)
+			}
+		})
+	}
+	for x in threads { thread.join(x); thread.destroy(x) }
 }

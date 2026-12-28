@@ -19,8 +19,9 @@ Sqe :: struct {
 }
 #assert(size_of(Sqe) == 64)
 
-OP_POLL, OP_ACCEPT, OP_CANCEL, OP_CLOSE, OP_SEND, OP_RECV, OP_ASK_SOCKET :: 6, 13, 14, 19, 26, 27, 46
-POLL_IN, POLL_MULTI :: 1, 1
+OP_POLL, OP_UNPOLL, OP_ACCEPT, OP_CANCEL, OP_CLOSE, OP_SEND, OP_RECV, OP_ASK_SOCKET :: 6, 7, 13, 14, 19, 26, 27, 46
+POLL_IN, POLL_OUT, POLL_MULTI :: 1, 4, 1
+QUIET             :: 1 << 6      // no completion for what has gone well
 UNTAKEN           :: 1       // what a socket can be asked: SOCKET_URING_OP_SIOCOUTQ, since Linux 6.7
 MSG_PEEK, MSG_TRUNC :: 0x02, 0x20
 MULTISHOT_ACCEPT  :: 1 << 0
@@ -64,16 +65,18 @@ can_be_dense :: proc() -> bool {
 	return linux.io_uring_register(r.fd, .REGISTER_PBUF_RING, &reg, 1) == nil
 }
 
-// make_ring takes the receive buffers of the server. Their number has to be a power of two. The kernel only listens to the thread that
-// has made the ring. An error says that io_uring is not allowed here, as in Docker, or that the kernel is too old: before 6.1.
+// make_ring takes the receive buffers of the server. Their number has to be a power of two, or none when nobody receives here. The kernel
+// only listens to the thread that has made the ring. An error says that io_uring is not allowed here, as in Docker, or that the kernel is too old: before 6.1.
 make_ring :: proc(r: ^Ring, pool: []u8, size, stride: int, dense: bool) -> linux.Errno {
 	r^ = {pool = pool, size = size, stride = stride, dense = dense, bell = -1}
-	count := len(pool) / stride
+	r.extra.allocator = context.allocator       // whoever asks for something may have another one by then
+	count := len(pool) / stride if len(pool) > 0 else 0
 	assert(count & (count - 1) == 0, "the number of buffers has to be a power of two")
 	p := uring.DEFAULT_PARAMS
 	p.flags += {.SUBMIT_ALL, .SINGLE_ISSUER, .DEFER_TASKRUN, .CQSIZE}
 	p.cq_entries = 4096
 	uring.init(&r.ring, &p, 1024) or_return
+	if count == 0 { return nil }
 	r.bufs_size = uint(count * size_of(Buf) + 4095) &~ 4095
 	page, e := linux.mmap(0, r.bufs_size, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS})
 	if e != nil { uring.destroy(&r.ring); return e }
@@ -87,7 +90,7 @@ make_ring :: proc(r: ^Ring, pool: []u8, size, stride: int, dense: bool) -> linux
 destroy_ring :: proc(r: ^Ring) {
 	if r.bell >= 0 { linux.close(linux.Fd(r.bell)) }
 	uring.destroy(&r.ring)
-	linux.munmap(r.bufs, r.bufs_size)
+	if r.bufs_size > 0 { linux.munmap(r.bufs, r.bufs_size) }
 	delete(r.pieces); delete(r.extra)
 }
 
@@ -144,6 +147,8 @@ ask :: proc(r: ^Ring, op: io.Op) {
 	case .Cancel:
 		s.opcode = OP_CANCEL
 		if op.target == {} { s.op_flags = CANCEL_ALL | CANCEL_FD } else { s.fd, s.addr = -1, transmute(u64)op.target }
+	case .Wait:     s.opcode, s.op_flags = OP_POLL, POLL_OUT if op.out else POLL_IN      // once, also for one that stays: then it is asked again
+	case .Unwait:   s.opcode, s.fd, s.addr, s.flags = OP_UNPOLL, -1, transmute(u64)op.target, QUIET
 	case .None, .Give, .Stray, .Shutdown, .Bell:
 	}
 }
@@ -188,6 +193,13 @@ take :: proc(r: ^Ring, out: []io.Completion, at_most: i64) -> (done: []io.Comple
 	}
 	uring.cq_advance(&r.ring, u32(n))
 	return out[:got], n < ready || len(r.extra) > 0
+}
+
+// is_ready asks whether something can be read, or written, at this moment.
+is_ready :: proc(fd: i32, out: bool) -> bool {
+	p := [1]linux.Poll_Fd{{fd = linux.Fd(fd), events = {.OUT} if out else {.IN}}}
+	n, _ := linux.poll(p[:], 0)
+	return n > 0
 }
 
 clock :: proc() -> i64 { t, _ := linux.clock_gettime(.MONOTONIC); return i64(t.time_sec) * 1_000_000 + i64(t.time_nsec) / 1000 }

@@ -6,7 +6,7 @@ import "core:strings"
 // A client has a script, which is all that it will ever send, and knows which answers have to come. It judges what it
 // gets byte by byte, and when the connection ends too early it asks whether the server had a right to do that.
 
-Want_Kind :: enum u8 { Now, Wait, Big, Echo, Chunked, Unknown, Broken, Too_Large, Long_Head, Endless, Waits, Head, Old, Whole, Head_Of_Big }
+Want_Kind :: enum u8 { Now, Wait, Big, Echo, Chunked, Unknown, Broken, Too_Large, Long_Head, Endless, Waits, Head, Old, Whole, Head_Of_Big, Ask }
 
 Want :: struct {
 	kind:        Want_Kind,
@@ -27,6 +27,8 @@ Client_State :: enum u8 { Coming, Talking, Done }
 
 Client :: struct {
 	sock:      int,
+	door:      int,         // the one that it comes to
+	follows:   int,         // it comes when so many others have left. 0: at its own time
 	state:     Client_State,
 	script:    [dynamic]u8,
 	wants:     [dynamic]Want,
@@ -208,6 +210,7 @@ hear :: proc(w: ^World, who: int, data: []u8) {
 				switch k.kind {
 				case .Now, .Old, .Whole: good = fmt.bprintf(text[:], "now %d", k.id)[c.body_at]
 				case .Wait: good = fmt.bprintf(text[:], "wait %d", k.id)[c.body_at]
+				case .Ask: good = fmt.bprintf(text[:], "ask %d", k.id)[c.body_at]
 				case .Big, .Echo, .Chunked, .Waits: good = big_byte(k.id, c.body_at)
 				case .Head, .Head_Of_Big: fail(w, "client %d only wants the head of answer %d, and gets a body", who, c.answered); return
 				case .Unknown, .Broken, .Too_Large, .Long_Head, .Endless:
@@ -238,11 +241,13 @@ hear :: proc(w: ^World, who: int, data: []u8) {
 		c.last = strings.contains(head, "connection: close")
 		k := &c.wants[c.answered]
 		c.status = status
-		if status == 500 && w.memory.refused > 0 { c.lost = true; c.closing = true; return }
-		if status != k.status && !(status == 408 && slow(w, k)) { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
+		if status == 500 && w.memory.refused > 0 && c.last { c.lost = true; c.closing = true; return }
+		// The answer to a question can get lost in two ways: the database is gone, or there is no memory for the letter with it.
+		no_answer := status == 503 && k.kind == .Ask && w.gone_asks[k.id] || status == 500 && (k.kind == .Ask || k.kind == .Wait) && w.papers.refused > 0
+		if status != k.status && !(status == 408 && slow(w, k)) && !no_answer { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
 		if status == k.status && size != k.n { fail(w, "client %d: answer %d has %d bytes and not %d", who, c.answered, size, k.n); return }
-		if (k.close || status >= 400 && status != 404) && !c.last { fail(w, "client %d: answer %d does not say that it is the last one", who, c.answered); return }
-		if c.last && !k.close && (status < 400 || status == 404) && w.stopped_at == 0 { fail(w, "client %d: answer %d is the last one for no reason", who, c.answered); return }
+		if (k.close || status >= 400 && status != 404 && !no_answer) && !c.last { fail(w, "client %d: answer %d does not say that it is the last one", who, c.answered); return }
+		if c.last && !k.close && (status < 400 || status == 404 || no_answer) && w.stopped_at == 0 { fail(w, "client %d: answer %d is the last one for no reason", who, c.answered); return }
 		c.in_body, c.body_at, c.body_left = true, 0, size if k.kind != .Head && k.kind != .Head_Of_Big else 0
 		if c.body_left == 0 { answer_done(w, who) }
 	}
@@ -286,6 +291,7 @@ write_script :: proc(w: ^World, who, count: int) {
 		k := Want{id = id, status = 200, begin = strings.builder_len(b)}
 		kinds := [?]Want_Kind{.Now, .Now, .Now, .Wait, .Wait, .Big, .Big, .Echo, .Echo, .Chunked, .Chunked, .Unknown, .Broken, .Too_Large, .Long_Head, .Endless, .Waits, .Waits, .Head, .Old, .Whole, .Head_Of_Big}
 		k.kind = kinds[pick(&w.c, len(kinds) if !w.c.small else 7)]
+		if w.f.database && pick(&w.c, 3) == 1 { k.kind = .Ask }
 		k.close = chance(&w.c, w.f.asks_to_close)
 		last := "connection: close\r\n" if k.close else ""
 		text: [32]u8
@@ -296,6 +302,9 @@ write_script :: proc(w: ^World, who, count: int) {
 		case .Wait:
 			k.n = len(fmt.bprintf(text[:], "wait %d", id))
 			fmt.sbprintf(&b, "GET /wait/%d/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", pick(&w.c, 30_000) if !w.c.small else pick(&w.c, 2) * 1000, id, last)
+		case .Ask:
+			k.n = len(fmt.bprintf(text[:], "ask %d", id))
+			fmt.sbprintf(&b, "GET /ask/%d/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", pick(&w.c, 10_000), id, last)
 		case .Big, .Head_Of_Big:
 			k.n = 1 + pick(&w.c, w.f.big) if !w.c.small else 90
 			fmt.sbprintf(&b, "%s /big/%d/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", "GET" if k.kind == .Big else "HEAD", k.n, id, last)

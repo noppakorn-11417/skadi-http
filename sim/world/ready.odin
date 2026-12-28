@@ -1,6 +1,7 @@
 package world
 
 import core "../../core"
+import engine "../../engine"
 import io "../../io"
 import ready "../../ready"
 
@@ -10,69 +11,75 @@ import ready "../../ready"
 // There the thread calls the kernel many times, and the world does not stand still meanwhile. So here it goes on inside of each
 // call: what happens between a read that finds nothing and the word that somebody waits is what makes such a loop hard.
 
-// Watch is what the kernel knows of a descriptor. It says everything once: `news` that there is something to read or an end,
+// Watch is what the kernel knows of a descriptor of a client. It says everything once: `news` that there is something to read or an end,
 // `room` that there is room again for whoever had none.
 Watch :: struct { on, writes, news, room: bool, since: u32 }
 
-Ready_World :: struct {
-	engine:    ready.Engine,
-	watches:   [64]Watch,
-	got:       [64]io.Completion,
-	signal:    bool,              // the server has to stop
-	interrupt: bool,              // the call that waits has to end, for that or because somebody rings
-	endless:   bool,              // nobody has a deadline
-	accepts:   int,               // so many accepts since the thread has asked for news
-	asleep:    bool,              // and nothing will happen any more
+// Listen is what it knows of a line. With epoll both ways are one thing: whoever is told once has to ask again for both. With kqueue
+// they are two.
+Listen :: struct { on: bool, mode: [2]ready.Mode, since: u32 }
+
+// ---- What an engine is here ----
+
+engine_start :: proc(e: ^engine.Engine, pool: []u8, size, stride: int) -> bool {
+	w := here
+	t := w.t
+	e.thread = t.number
+	if !e.by_ready { return true }
+	ready.make_engine(&t.engine, pool, size, stride)
+	if w.f.share > 0 { t.engine.share = w.f.share }
+	t.engine.dense, t.engine.apart, t.engine.bug = w.f.dense, w.f.mac, w.bug.ready
+	return true
+}
+engine_destroy :: proc(_: ^engine.Engine) {}        // the next run takes the same one
+
+engine_ask :: proc(e: ^engine.Engine, op: io.Op) {
+	w := here
+	context = w.normal
+	if e.thread != w.t.number { fail(w, "thread %d asks the kernel of thread %d for something", w.t.number, e.thread) }
+	if w.failure != "" { return }
+	if e.by_ready { ask_ready(w, op) } else { submit(w, op) }
 }
 
-@(thread_local) here: ^World
+// engine_take is only for what a thread does at its very end. Everything else goes through `round`.
+engine_take :: proc(e: ^engine.Engine, out: []io.Completion, _: i64) -> (done: []io.Completion, more: bool) { return out[:0], false }
 
-begin_ready :: proc(w: ^World, bug: core.Bug) {
-	here = w
-	ready.kernel = {ready_watch, ready_watch_writes, ready_wait, ready_accept, ready_recv, ready_unread, ready_untaken, ready_send, ready_shutdown, ready_close, proc() -> i64 { return here.now }}
-	ready.make_engine(&w.engine, w.server.pool, w.config.buffer_size, w.config.buffer_size + core.SLACK)
-	if w.f.share > 0 { w.engine.share = w.f.share }
-	w.engine.dense = w.f.dense
-	if bug >= .Short_Read_Hides_The_End && bug <= .Full_Is_Free { w.engine.bug = ready.Bug(int(bug) - int(core.Bug.Short_Read_Hides_The_End) + 1) }
+engine_ring :: proc "contextless" (e: ^engine.Engine) {
+	w := here
+	context = w.normal
+	t := &w.sides[e.thread]
+	if t.over && t.m == nil { fail(w, "somebody rings the bell of thread %d, which is gone", e.thread); return }
+	if w.telling { tell(w, "bell    of thread %d", e.thread) }
+	t.rung = true
+	wake(w, t, w.now + lag(w))
 }
 
-// run_by_ready is the loop around the server, as ../../serve.odin has it.
-run_by_ready :: proc(w: ^World) {
-	here, w.asleep = w, false
-	for w.failure == "" && !w.asleep {
-		// Whoever goes round here without ever calling the kernel is caught too.
-		w.events += 1
-		if w.events > most_events(w) { fail(w, "it goes round and round"); return }
-		for op in w.server.ops { ask_ready(w, op); if w.failure != "" { return } }
-		clear(&w.server.ops)
-		if w.memory.broken != "" { fail(w, "%s", w.memory.broken); return }
-		if core.is_over(&w.server) { break }
-		next := core.next_time(&w.server)
-		w.endless = next == core.NEVER && len(w.letters) == 0
-		n := len(w.got)
-		if chance(&w.c, w.f.part) { n = 1 + pick(&w.c, 8) }
-		got, more := ready.take(&w.engine, w.got[:n], clamp(next - w.now, 1, 1_000_000) if len(w.letters) == 0 else 0)
-		if w.failure != "" { return }
-		if w.signal && !w.server.stopping { core.stop(&w.server) }
-		step(w, got, !more)
-	}
-	// What is left happens to the clients alone.
-	for w.failure == "" && !w.asleep { e, ok := next_event(w); if !ok { return }; happen(w, e) }
+engine_is_ready :: proc(fd: i32, out: bool) -> bool {
+	w := here
+	pass(w)
+	if w.fds[fd] == NOBODY { return true }
+	in_, room, hup := state(w, w.fds[fd])
+	w.looked = w.now
+	return hup || (room if out else in_)
 }
+
+// ---- The kernel ----
 
 ask_ready :: proc(w: ^World, op: io.Op) {
 	if !judge_the_request(w, op) { return }
 	if op.kind == .Accept || op.kind == .Recv || op.kind == .Send {
-		if int(op.fd) < len(w.engine.fds) { if f := w.engine.fds[op.fd]; f.sends if op.kind == .Send else f.reads { fail(w, "the server asks for %v on descriptor %d a second time, and the first is on the way", op.kind, op.fd); return } }
+		if int(op.fd) < len(w.engine.fds) { if f := w.engine.fds[op.fd]; f.what != .Other && (f.sends if op.kind == .Send else f.reads) { fail(w, "the server asks for %v on descriptor %d a second time, and the first is on the way", op.kind, op.fd); return } }
 	}
 	if w.telling && op.kind != .Give { tell_request(w, op) }
 	ready.ask(&w.engine, op)
 }
 
-// pass lets a little time go by between two calls.
+// pass lets a little time go by, as every call to the kernel does. The other threads run meanwhile. Sometimes it is no time at all, and what
+// would happen at this moment has not happened yet.
 pass :: proc(w: ^World) {
+	context = w.normal
 	w.events += 1
-	if w.events > most_events(w) { fail(w, "it goes round and round") }
+	if goes_round(w) { return }
 	if d := lag(w); d > 0 { until(w, w.now + d) }
 }
 
@@ -81,11 +88,21 @@ until :: proc(w: ^World, at: i64) {
 	w.now = max(w.now, at)
 }
 
-// state is what the kernel sees at a descriptor when it is asked.
-state :: proc(w: ^World, fd: int) -> (in_, out, hup: bool) {
-	if fd == LISTENER { return len(w.backlog) > 0, false, false }
+// state is what the kernel sees at a socket or a line when it is asked. `hup` says that nothing will ever go either way, and that is said to
+// everybody, whatever he waits for.
+state :: proc(w: ^World, what: int) -> (in_, out, hup: bool) {
+	if what >= LINES { x := &w.lines[what - LINES]; return x.can[.In], x.can[.Out], x.reset }
+	s := &w.socks[what]
+	return s.arrived > s.read || s.ended || s.reset || s.stopped, has_room(w, s) || s.reset || s.shut, s.reset || (s.ended || s.stopped) && s.shut
+}
+
+// state_of_a_client is the same for the descriptor of a client or of a door. There the end of what comes is asked for as well.
+@(private)
+state_of_a_client :: proc(w: ^World, fd: int) -> (in_, out, hup: bool) {
+	if fd > LISTENER - MOST_DOORS { return len(w.backlogs[LISTENER - fd]) > 0, false, false }
 	s := &w.socks[w.fds[fd]]
-	return s.arrived > s.read || s.ended || s.reset || s.stopped, has_room(w, s) || s.reset || s.shut, s.ended || s.reset || s.stopped
+	in_, out, _ = state(w, w.fds[fd])
+	return in_, out, s.ended || s.reset || s.stopped
 }
 
 // news: something has changed at a socket. Whoever could not write hears of room only once.
@@ -97,16 +114,21 @@ news :: proc(w: ^World, sock: int, kind: io.Kind) {
 
 // Who has news first is told of first.
 has_news :: proc(w: ^World, fd: int, room := false) {
-	x := &w.watches[fd]
-	if !x.news && !x.room { x.since = w.order; w.order += 1 }
-	if room { x.room = true } else { x.news = true }
+	for &t in w.sides[:w.f.threads] {
+		x := &t.watches[fd]
+		if !x.on { continue }
+		if !x.news && !x.room { x.since = w.order; w.order += 1 }
+		if room { x.room = true } else { x.news = true }
+		if !t.running { wake(w, &t, w.now + lag(w)) }
+	}
 }
 
 ready_watch :: proc(fd: i32) {
 	w := here
 	pass(w)
+	if w.failure != "" { return }
 	x := &w.watches[fd]
-	if fd != LISTENER && w.fds[fd] == NOBODY { fail(w, "the kernel is to watch descriptor %d, which is closed", fd); return }
+	if fd <= LISTENER - MOST_DOORS && w.fds[fd] == NOBODY { fail(w, "the kernel is to watch descriptor %d, which is closed", fd); return }
 	if x.on { fail(w, "the kernel is to watch descriptor %d a second time", fd); return }
 	x.on = true
 	has_news(w, int(fd))
@@ -115,6 +137,7 @@ ready_watch :: proc(fd: i32) {
 ready_watch_writes :: proc(fd: i32, watched: bool) {
 	w := here
 	pass(w)
+	if w.failure != "" { return }
 	x := &w.watches[fd]
 	if w.fds[fd] == NOBODY { fail(w, "the kernel is to watch descriptor %d, which is closed", fd); return }
 	if x.writes { fail(w, "the kernel hears a second time that somebody wants to write to descriptor %d", fd); return }
@@ -123,64 +146,105 @@ ready_watch_writes :: proc(fd: i32, watched: bool) {
 	has_news(w, int(fd)); has_news(w, int(fd), true)
 }
 
-ready_wait :: proc(e: ^ready.Engine, at_most: i64) -> (went_on: bool) {
+ready_listen :: proc(fd: i32, has, want: [2]ready.Mode, known: bool) -> int {
 	w := here
-	end := w.now + at_most
-	if len(e.turn) > 0 { fail(w, "a list of %d descriptors is gone through, and stays", len(e.turn)); return false }
-	for &s in w.socks { s.reads = 0 }
-	w.accepts = 0
 	pass(w)
-	for {
-		if w.failure != "" { return false }
-		if w.interrupt { w.interrupt = false; return false }
-		if anything_new(w) { break }
-		if at_most == 0 { return true }
-		// Now it goes to sleep. The kernel has said everything that it knows, so nothing that somebody waits for may be possible.
-		for f, fd in w.engine.fds {
-			if !f.reads && !f.sends { continue }
-			in_, out, _ := state(w, fd)
-			if f.reads && in_ { fail(w, "the thread goes to sleep, and descriptor %d has something to read", fd); return false }
-			if f.sends && out { fail(w, "the thread goes to sleep, and descriptor %d has room for what has to be sent", fd); return false }
-		}
-		if len(w.heap) == 0 && w.endless { w.asleep = true; return false }
-		if len(w.heap) == 0 || w.heap[0].at > end { w.now = max(w.now, end); return true }
-		x, _ := next_event(w)
-		happen(w, x)
+	if w.failure != "" { return 0 }
+	if w.fds[fd] == NOBODY { return io.BAD }
+	x := &w.listens[fd]
+	if w.fds[fd] >= LINES && w.lines[w.fds[fd] - LINES].file { return ready.NEVER_WAITS }
+	if !w.f.mac {
+		if known != x.on { return io.NOT_FOUND if known else ready.EXISTS }
+		if refuses(w, w.fds[fd]) { return io.NO_MEMORY }
 	}
-	// It has something to say, but the thread does not run at once.
-	pass(w)
-	if at_most > 0 && chance(&w.c, w.f.stall) {
-		if w.telling { tell(w, "server  does not run for a while") }
-		w.stalled = true
-		until(w, w.now + (17_000 if w.c.small else 1 + i64(pick(&w.c, 40_000))))
+	x.on = true
+	for i in 0 ..< 2 {
+		if w.f.mac && want[i] == has[i] { continue }
+		if w.f.mac && want[i] != .No && refuses(w, w.fds[fd]) { return io.NO_MEMORY }
+		x.mode[i] = want[i]
 	}
-	apart := pick(&w.c, 2) == 1        // kqueue says each thing by itself, and epoll everything that is true at that moment
-	for told := 0; w.f.per_call == 0 || told < w.f.per_call; {
-		fd := -1
-		for &x, i in w.watches { if x.on && (x.news || x.room) && (fd < 0 || x.since < w.watches[fd].since) { fd = i } }
-		if fd < 0 { break }
-		x := &w.watches[fd]
-		in_, out, hup := state(w, fd)
-		out &&= x.writes
-		if apart { in_ &&= x.news; out &&= x.room; hup &&= x.news || x.writes }
-		x.news, x.room = false, false
-		if !(in_ || out || hup) { if !chance(&w.c, w.f.idle_talk) { continue }; in_ = true; if fd != LISTENER { w.socks[w.fds[fd]].empty = false } }
-		told += 1
-		if w.telling { tell(w, "kernel  descriptor %d:%s%s%s", fd, " something to read" if in_ else "", " room to write" if out else "", " the end" if hup else "") }
-		ready.happened(e, i32(fd), in_, out, hup)
-		if w.failure != "" { return false }
-	}
+	x.since = w.order
+	w.order += 1
+	return 0
+}
+
+// refuses: the kernel has no memory for one who wants to wait.
+@(private)
+refuses :: proc(w: ^World, what: int) -> bool {
+	if what < LINES || !chance(&w.c, w.f.no_waits) { return false }
+	if w.telling { tell(w, "kernel  has no memory for a wait on %d", w.lines[what - LINES].fd) }
+	w.lines[what - LINES].refused = true
 	return true
 }
 
-anything_new :: proc(w: ^World) -> bool {
-	for &x, fd in w.watches {
-		if !x.on || !(x.news || x.room) { continue }
-		in_, out, hup := state(w, fd)
-		if in_ || out && x.writes || hup || w.f.idle_talk > 0 { return true }
+ready_forget :: proc(fd: i32, has: [2]ready.Mode) {
+	w := here
+	pass(w)
+	if w.failure != "" || w.fds[fd] == NOBODY { return }
+	if !w.f.mac { w.listens[fd] = {}; return }
+	for i in 0 ..< 2 { if has[i] != .No { w.listens[fd].mode[i] = .No } }
+}
+
+// can_say is what epoll or kqueue would say of a line now.
+@(private)
+can_say :: proc(w: ^World, fd: int, x: ^Listen) -> (in_, out, hup: bool) {
+	if !x.on || x.mode == {} || w.fds[fd] == NOBODY { return }
+	in_, out, hup = state(w, w.fds[fd])
+	if w.f.mac { return (in_ || hup) && x.mode[0] != .No, (out || hup) && x.mode[1] != .No, false }
+	return in_ && x.mode[0] != .No, out && x.mode[1] != .No, hup
+}
+
+ready_wait :: proc(e: ^ready.Engine, at_most: i64) {
+	w := here
+	t := w.t
+	if len(e.turn) > 0 { fail(w, "a list of %d descriptors is gone through, and stays", len(e.turn)); return }
+	for &s in w.socks { if s.side == t.number { s.reads = 0 } }
+	t.accepts = 0
+	pass(w)
+	if w.failure != "" { return }
+	// Whoever has rung ends the sleep, whether there is something else or not.
+	was_rung := t.rung
+	if was_rung { t.rung, e.rung = false, true }
+	apart := pick(&w.c, 2) == 1        // kqueue says each thing by itself, and epoll everything that is true at that moment
+	told, began := 0, w.order
+	for w.f.per_call == 0 || told < w.f.per_call {
+		fd, line := -1, false
+		first: u32
+		for &x, i in t.watches { if x.on && (x.news || x.room) && (fd < 0 || i32(x.since - first) < 0) { fd, first = i, x.since } }
+		for &x, i in t.listens {
+			// Who hears it each time hears it once in each call.
+			if !x.on || fd >= 0 && i32(x.since - first) > 0 || i32(x.since - began) >= 0 { continue }
+			if in_, out, hup := can_say(w, i, &x); in_ || out || hup { fd, first, line = i, x.since, true }
+		}
+		if fd < 0 { break }
+		if line {
+			x := &t.listens[fd]
+			in_, out, hup := can_say(w, fd, x)
+			if w.f.mac {
+				if in_ && x.mode[0] == .Once { x.mode[0] = .No }
+				if out && x.mode[1] == .Once { x.mode[1] = .No }
+			} else if x.mode[0] != .Stays && x.mode[1] != .Stays { x.mode = {} }
+			x.since = w.order
+			w.order += 1
+			told += 1
+			if w.telling { tell(w, "kernel  line %d:%s%s%s", fd, " something to read" if in_ else "", " room to write" if out else "", " the end" if hup else "") }
+			if w.f.mac && in_ && out { ready.happened(e, i32(fd), true, false, false); if w.failure != "" { return }; in_ = false }
+			ready.happened(e, i32(fd), in_, out, hup)
+			if w.failure != "" { return }
+			continue
+		}
+		x := &t.watches[fd]
+		in_, out, hup := state_of_a_client(w, fd)
+		out &&= x.writes
+		if apart { in_ &&= x.news; out &&= x.room; hup &&= x.news || x.writes }
 		x.news, x.room = false, false
+		if !(in_ || out || hup) { if !chance(&w.c, w.f.idle_talk) { continue }; in_ = true; if fd <= LISTENER - MOST_DOORS { w.socks[w.fds[fd]].empty = false } }
+		told += 1
+		if w.telling { tell(w, "kernel  descriptor %d:%s%s%s", fd, " something to read" if in_ else "", " room to write" if out else "", " the end" if hup else "") }
+		ready.happened(e, i32(fd), in_, out, hup)
+		if w.failure != "" { return }
 	}
-	return false
+	t.nap = at_most if told == 0 && !was_rung else 0
 }
 
 ready_accept :: proc(fd: i32) -> int {
@@ -190,9 +254,8 @@ ready_accept :: proc(fd: i32) -> int {
 	if w.accepts > 8 * w.engine.share { fail(w, "so many come in that the others do not get their turn"); return ready.AGAIN }
 	pass(w)
 	if w.failure != "" { return ready.AGAIN }
-	res, nobody := let_in(w)
+	res, nobody := let_in(w, LISTENER - int(fd))
 	if nobody { return ready.AGAIN }
-	if res >= 0 { w.watches[res] = {} }
 	if w.telling { tell(w, "kernel  somebody comes in: %s", name_of(res)) }
 	return res
 }
@@ -201,7 +264,7 @@ ready_recv :: proc(fd: i32, b: []u8, only_a_look: bool) -> int {
 	w := here
 	pass(w)
 	if w.failure != "" { return ready.AGAIN }
-	if w.fds[fd] == NOBODY { fail(w, "somebody reads from descriptor %d, which is closed", fd); return ready.AGAIN }
+	if w.fds[fd] == NOBODY || w.fds[fd] >= LINES { fail(w, "somebody reads from descriptor %d, which is closed", fd); return ready.AGAIN }
 	s := &w.socks[w.fds[fd]]
 	if !w.engine.fds[fd].reads { fail(w, "somebody reads from descriptor %d, and nobody has asked for that", fd); return ready.AGAIN }
 	s.reads += 1
@@ -224,47 +287,52 @@ ready_recv :: proc(fd: i32, b: []u8, only_a_look: bool) -> int {
 	return ready.AGAIN
 }
 
+// client_at is the socket behind a descriptor that the server uses, or -1 when that is a mistake.
+@(private)
+client_at :: proc(w: ^World, fd: i32, what: string) -> int {
+	pass(w)
+	if w.failure != "" { return -1 }
+	if w.fds[fd] == NOBODY || w.fds[fd] >= LINES { fail(w, "somebody %s descriptor %d, which is %s", what, fd, "closed" if w.fds[fd] == NOBODY else "no client's"); return -1 }
+	return w.fds[fd]
+}
+
 ready_unread :: proc(fd: i32) -> int {
 	w := here
-	pass(w)
-	if w.fds[fd] == NOBODY { fail(w, "somebody asks how much is unread at descriptor %d, which is closed", fd); return io.BAD }
-	return unread(w, w.fds[fd])
+	sock := client_at(w, fd, "asks how much is unread at")
+	return unread(w, sock) if sock >= 0 else io.BAD
 }
 
 ready_untaken :: proc(fd: i32) -> int {
 	w := here
-	pass(w)
-	if w.fds[fd] == NOBODY { fail(w, "somebody asks what is not taken from descriptor %d, which is closed", fd); return io.BAD }
-	return len(w.socks[w.fds[fd]].stream) - w.socks[w.fds[fd]].delivered
+	sock := client_at(w, fd, "asks what is not taken from")
+	return len(w.socks[sock].stream) - w.socks[sock].delivered if sock >= 0 else io.BAD
 }
 
 ready_send :: proc(fd: i32, b: []u8) -> int {
 	w := here
-	pass(w)
-	if w.failure != "" { return ready.AGAIN }
-	if w.fds[fd] == NOBODY { fail(w, "somebody writes to descriptor %d, which is closed", fd); return ready.AGAIN }
-	slot := -1
-	for &c, i in w.server.conns { if c.state != .Free && c.fd == fd { slot = i } }
-	n, full := put_out(w, w.fds[fd], slot, b)
-	if full { w.socks[w.fds[fd]].full = true; return ready.AGAIN }
+	sock := client_at(w, fd, "writes to")
+	if sock < 0 { return ready.AGAIN }
+	n, full := put_out(w, sock, b)
+	if full { w.socks[sock].full = true; return ready.AGAIN }
 	if w.telling { tell(w, "kernel  takes %s of %d bytes for %d", name_of(n), len(b), fd) }
 	return n
 }
 
 ready_shutdown :: proc(fd: i32, both: bool) -> int {
 	w := here
-	pass(w)
-	if w.fds[fd] == NOBODY { fail(w, "somebody shuts descriptor %d down, which is closed", fd); return io.BAD }
-	return shut_down(w, w.fds[fd], both)
+	sock := client_at(w, fd, "shuts down")
+	return shut_down(w, sock, both) if sock >= 0 else io.BAD
 }
 
 ready_close :: proc(fd: i32) -> int {
 	w := here
-	pass(w)
-	if w.fds[fd] == NOBODY { fail(w, "descriptor %d is closed a second time", fd); return io.BAD }
+	sock := client_at(w, fd, "closes")
+	if sock < 0 { return io.BAD }
 	if free_fd(w) < 0 { w.room_at = w.now }
-	sock := w.fds[fd]
-	w.fds[fd], w.watches[fd] = NOBODY, {}
+	w.fds[fd] = NOBODY
+	for &t in w.sides[:w.f.threads] { t.watches[fd] = {} }
 	let_go(w, sock)
 	return 0
 }
+
+@(private) _ :: core.NEVER

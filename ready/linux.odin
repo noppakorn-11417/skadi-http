@@ -26,17 +26,36 @@ when !PRETENDED {
 		linux.epoll_ctl(raw(poll), .MOD if watched else .ADD, raw(fd), &ev)
 	}
 
+	// sys_listen is for the descriptors of others. Whoever wants to hear a thing once is not told again before he asks. What stays is said
+	// each time that somebody looks and it is still so.
 	@(private)
-	sys_wait :: proc(e: ^Engine, at_most: i64) -> bool {
+	sys_listen :: proc(poll, fd: i32, _, want: [2]Mode, known: bool) -> int {
+		ev: linux.EPoll_Event
+		ev.data.fd = raw(fd)
+		if want[0] != .No { ev.events += {.IN} }
+		if want[1] != .No { ev.events += {.OUT} }
+		if want[0] != .Stays && want[1] != .Stays { ev.events += {.ONESHOT} }
+		return said(0, linux.epoll_ctl(raw(poll), .MOD if known else .ADD, raw(fd), &ev))
+	}
+	@(private) sys_forget :: proc(poll, fd: i32, _: [2]Mode) { linux.epoll_ctl(raw(poll), .DEL, raw(fd), nil) }
+
+	// is_ready asks whether something can be read, or written, at this moment.
+	is_ready :: proc(fd: i32, out: bool) -> bool {
+		p := [1]linux.Poll_Fd{{fd = raw(fd), events = {.OUT} if out else {.IN}}}
+		n, _ := linux.poll(p[:], 0)
+		return n > 0
+	}
+
+	@(private)
+	sys_wait :: proc(e: ^Engine, at_most: i64) {
 		events: [256]linux.EPoll_Event = ---
 		t := linux.Time_Spec{uint(at_most / 1_000_000), uint(at_most % 1_000_000 * 1000)}
 		n, err := linux.epoll_pwait2(raw(e.poll), &events[0], len(events), &t, nil)
-		if err != nil { return false }
+		if err != nil { return }
 		for ev in events[:n] {
 			if i32(ev.data.fd) == e.bell { e.rung = true; continue }
 			happened(e, i32(ev.data.fd), .IN in ev.events, .OUT in ev.events, ev.events & {.RDHUP, .HUP, .ERR} != {})
 		}
-		return true
 	}
 
 	@(private)
