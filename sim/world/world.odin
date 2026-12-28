@@ -341,7 +341,7 @@ step :: proc(w: ^World, done: []io.Completion, all: bool) {
 	}
 	send_letters(w)
 	for &c in w.server.conns {
-		if c.state != .Free && c.state != .Open && len(c.input) + len(c.next) > 0 { fail(w, "a connection that has come to its end holds %d bytes", len(c.input) + len(c.next)); return }
+		if c.state != .Free && c.state != .Open && int(c.input.len) + int(c.next.len) > 0 { fail(w, "a connection that has come to its end holds %d bytes", int(c.input.len) + int(c.next.len)); return }
 	}
 	if i := core.nobody_looks(&w.server); i >= 0 { fail(w, "nobody looks at connection %d when its time is up", i); return }
 	w.scarce_at = min(w.scarce_at, w.now) if 4 * w.server.live >= 3 * w.server.slots else max(i64)
@@ -351,7 +351,7 @@ step :: proc(w: ^World, done: []io.Completion, all: bool) {
 		if c.state != .Open || w.f.slow > 0 || w.stalled || w.f.part > 0 || w.f.busy > 0 { continue }
 		// A kernel that is never late ends a receive at once. Then only what was on its way can come on top of what may wait.
 		limit := w.config.in_max + w.config.buffers * w.config.buffer_size + w.f.receive_buffer
-		if len(c.input) > limit { fail(w, "%d bytes wait for one connection, and %d are allowed", len(c.input), limit); return }
+		if int(c.input.len) > limit { fail(w, "%d bytes wait for one connection, and %d are allowed", int(c.input.len), limit); return }
 	}
 	if n := len(w.server.ops); w.f.settle && all && !core.nothing_left(&w.server) { fail(w, "the server had not done everything: %v is still to do", w.server.ops[n].kind); return }
 	if w.stopped_at > 0 && w.over_at == 0 {

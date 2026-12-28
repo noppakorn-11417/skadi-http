@@ -35,7 +35,7 @@ main :: proc() {
 - **A thread for each processor,** and each new connection goes to the one that has the fewest.
 - **Answers that come later.** A handler that has to wait takes a ticket, and any thread gives the answer.
 - **Limits for everything a client can do:** a slow request, a slow reader, a head or a body that is too long, a connection that says nothing. A client is only blamed for its own time: before it has to go, the kernel is asked whether something of it lies there unread.
-- **An idle connection takes 272 bytes** here, and about 4 KB in the kernel.
+- **An idle connection takes 200 bytes** here, and about 4 KB in the kernel.
 - **It ends in order:** after SIGTERM nobody new comes in, and everybody gets the answer that he waits for. One that was killed can start again at once.
 
 ## Quick start

@@ -71,7 +71,7 @@ time_of :: proc(s: ^Server, c: ^Conn) -> (at: i64, why: Why) {
 	case .Open:
 		if planted(s, .Idle_Clock_Not_Stopped) { return c.quiet + s.idle_us, .Idle }
 		if .Send in c.flying { return c.moved + s.write_us, .Write }
-		if planted(s, .Second_Answer) && len(c.input) == 0 && c.waiting { return c.quiet + s.request_us, .Request }
+		if planted(s, .Second_Answer) && c.input.len == 0 && c.waiting { return c.quiet + s.request_us, .Request }
 		if c.waiting { return NEVER, .None }
 		if h1.begun(&c.reader) { return c.began + s.request_us, .Request }
 		// When the server ends, who has nothing to do goes at once. But what he may have sent is heard first.

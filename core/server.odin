@@ -173,9 +173,9 @@ Conn :: struct {
 	turn:    u32,                // so many answers have come later
 	big:     struct { fill: Fill, from: rawptr, at, left: int },
 	reader:  h1.Reader,          // a request that is not whole
-	input:   [dynamic]u8,        // what nobody has looked at yet, because the answers before it are not done
-	out:     [dynamic]u8,        // what the kernel sends. Nobody touches it meanwhile
-	next:    [dynamic]u8,        // what comes after it
+	input:   Buf,                // what nobody has looked at yet, because the answers before it are not done
+	out:     Buf,                // what the kernel sends. Nobody touches it meanwhile
+	next:    Buf,                // what comes after it
 	sent:    int,
 	began:   i64,                // when the request that is not whole began
 	moved:   i64,                // when the last bytes went out
@@ -352,7 +352,6 @@ accepted :: proc(s: ^Server, done: io.Completion) {
 	c := &s.conns[pop(&s.free)]
 	gen := c.gen
 	c^ = {gen = gen, fd = done.res, state = .Open, quiet = s.now}
-	c.input.allocator, c.out.allocator, c.next.allocator = s.memory, s.memory, s.memory
 	s.live += 1
 	if !s.scarce && 4 * s.live >= 3 * s.slots {
 		// From now on those who say nothing are looked at earlier.
@@ -400,7 +399,7 @@ completed :: proc(s: ^Server, c: ^Conn, done: io.Completion) {
 			break
 		}
 		if done.res > 0 {
-			c.sent += int(done.res) if !planted(s, .Short_Send_Taken_For_Whole) else len(c.out) - c.sent
+			c.sent += int(done.res) if !planted(s, .Short_Send_Taken_For_Whole) else int(c.out.len) - c.sent
 			c.moved, c.quiet = s.now, s.now
 		} else if done.res != io.INTERRUPTED || planted(s, .Interrupted_Is_Dead) { c.dead = true }
 	case .Shutdown:
@@ -437,9 +436,9 @@ completed :: proc(s: ^Server, c: ^Conn, done: io.Completion) {
 take :: proc(s: ^Server, c: ^Conn, data: []u8) {
 	used := 0
 	when PLANTED { if len(c.lent) > 0 { put(s, c, &c.input, c.lent); c.lent = nil } }
-	if len(c.input) == 0 { used = requests(s, c, data) }
+	if c.input.len == 0 { used = requests(s, c, data) }
 	if used < len(data) && !c.last {
-		when PLANTED { if s.bug == .Buffer_Given_And_Used && len(c.input) == 0 { c.lent = data[used:]; return } }
+		when PLANTED { if s.bug == .Buffer_Given_And_Used && c.input.len == 0 { c.lent = data[used:]; return } }
 		put(s, c, &c.input, data[used:])
 	}
 }
@@ -447,18 +446,18 @@ take :: proc(s: ^Server, c: ^Conn, data: []u8) {
 // room makes room for so many bytes at the end, with more after them that the parser may read. When the memory is refused, the
 // connection ends.
 @(private)
-room :: proc(s: ^Server, c: ^Conn, to: ^[dynamic]u8, size: int) -> bool {
-	need := len(to) + size + SLACK
-	if need > cap(to) && reserve(to, max(need, 2 * cap(to))) != nil && !planted(s, .Memory_Refused_Not_Noticed) { c.dead = true; return false }
-	return len(to) + size <= cap(to)
+room :: proc(s: ^Server, c: ^Conn, to: ^Buf, size: int) -> bool {
+	need := int(to.len) + size + SLACK
+	if need > int(to.cap) && buf_reserve(to, max(need, 2 * int(to.cap)), s.memory) != nil && !planted(s, .Memory_Refused_Not_Noticed) { c.dead = true; return false }
+	return int(to.len) + size <= int(to.cap)
 }
 
 @(private)
-put :: proc(s: ^Server, c: ^Conn, to: ^[dynamic]u8, data: []u8) { if room(s, c, to, len(data)) { append(to, ..data) } }
+put :: proc(s: ^Server, c: ^Conn, to: ^Buf, data: []u8) { if room(s, c, to, len(data)) { buf_append(to, data) } }
 
 // waiting_out is how much of the answers has not been taken by the kernel.
 @(private)
-waiting_out :: proc(c: ^Conn) -> int { return len(c.out) - c.sent + len(c.next) }
+waiting_out :: proc(c: ^Conn) -> int { return int(c.out.len) - c.sent + int(c.next.len) }
 
 // ready says whether the next request may be looked at. Its answer has to come after all the others.
 @(private)
@@ -538,8 +537,8 @@ complain :: proc(s: ^Server, c: ^Conn, status: int) {
 
 // answers is where the next bytes go: behind what the kernel is sending, and never into it.
 @(private)
-answers :: proc(s: ^Server, c: ^Conn) -> ^[dynamic]u8 {
-	if planted(s, .Answer_Moved_While_Sending) && len(c.next) == 0 { return &c.out }
+answers :: proc(s: ^Server, c: ^Conn) -> ^Buf {
+	if planted(s, .Answer_Moved_While_Sending) && c.next.len == 0 { return &c.out }
 	return &c.next
 }
 
@@ -556,9 +555,8 @@ say :: proc(s: ^Server, c: ^Conn, r: ^Response) {
 	small := r.fill == nil && !none && !c.headless       // its body goes behind the head, into the same memory
 	if !room(s, c, to, 200 + len(r.type) + len(r.extra) + len(s.date) + (size if small else 0)) { return }
 	// There is room for all of it, so it is written where it belongs, and the length is set once at the end.
-	at := len(to)
-	non_zero_resize(to, cap(to))
-	p := raw_data(to^)
+	at := int(to.len)
+	p := to.data
 	text :: #force_inline proc "contextless" (p: [^]u8, at: ^int, x: string) {
 		intrinsics.mem_copy_non_overlapping(&p[at^], raw_data(x), len(x))
 		at^ += len(x)
@@ -580,7 +578,7 @@ say :: proc(s: ^Server, c: ^Conn, r: ^Response) {
 	if len(r.extra) > 0 { text(p, &at, string(r.extra[:])) }
 	text(p, &at, "connection: close\r\n\r\n" if c.last else "\r\n")
 	if small && size > 0 { text(p, &at, string(r.body)) }
-	non_zero_resize(to, at)
+	to.len = u32(at)
 	if none || c.headless && !planted(s, .Body_For_Head) { return }
 	if r.fill != nil { c.big, c.still = {r.fill, r.from, 0, size}, r.still && size >= s.direct_min } else if !small { put(s, c, to, r.body) }
 }
@@ -589,33 +587,33 @@ say :: proc(s: ^Server, c: ^Conn, r: ^Response) {
 advance :: proc(s: ^Server, c: ^Conn) {
 	if c.state == .Open && !c.dead {
 		// Behind the last answer nothing is read any more.
-		if c.last { clear(&c.input) }
+		if c.last { c.input.len = 0 }
 		// Writing can make room for the next request, and its answer is the next thing to write.
 		for !planted(s, .Pipeline_Stops) {
 			if !planted(s, .Next_Request_Waits) { write(s, c) }
-			if len(c.input) == 0 || !ready(s, c) { break }
-			used := requests(s, c, c.input[:])
-			if c.last { clear(&c.input) } else if used > 0 { remove_range(&c.input, 0, used) }
+			if c.input.len == 0 || !ready(s, c) { break }
+			used := requests(s, c, buf_bytes(c.input))
+			if c.last { c.input.len = 0 } else if used > 0 { buf_drop(&c.input, used) }
 			if used == 0 { break }
 		}
-		if planted(s, .Pipeline_Stops) && len(c.input) > 0 && .Send not_in c.flying && c.quiet != s.now && ready(s, c) {
-			used := requests(s, c, c.input[:])
-			remove_range(&c.input, 0, used)
+		if planted(s, .Pipeline_Stops) && c.input.len > 0 && .Send not_in c.flying && c.quiet != s.now && ready(s, c) {
+			used := requests(s, c, buf_bytes(c.input))
+			buf_drop(&c.input, used)
 		}
 		write(s, c)
-		if c.eof && !c.last && len(c.input) == 0 && h1.begun(&c.reader) {
+		if c.eof && !c.last && c.input.len == 0 && h1.begun(&c.reader) {
 			// Nothing more comes, and half a request is there. When it is wrong already, the client hears that.
 			c.last = true
 			if status := h1.stopped(&s.http, &c.reader, &s.request); status != 0 { complain(s, c, status); write(s, c) }
 		}
 		done := .Send not_in c.flying && waiting_out(c) == 0 && c.big.left == 0 && !c.waiting && !c.dead
-		if planted(s, .Shutdown_Before_The_End) && c.last && c.big.left == 0 && !c.waiting && len(c.next) == 0 { done = true }
+		if planted(s, .Shutdown_Before_The_End) && c.last && c.big.left == 0 && !c.waiting && c.next.len == 0 { done = true }
 		if planted(s, .Half_Close_Is_The_End) && c.eof { end(s, c) }
 		switch {
 		case !done:
 		case c.last: finish(s, c)
 		case c.eof: if !planted(s, .End_Not_Seen) { end(s, c) }
-		case len(c.input) == 0: forget(s, c, false)      // nothing to do, but perhaps for a request that is not whole
+		case c.input.len == 0: forget(s, c, false)      // nothing to do, but perhaps for a request that is not whole
 		}
 	}
 	if c.dead && (c.state == .Open || c.state == .Lingering) { end(s, c) }
@@ -629,24 +627,21 @@ advance :: proc(s: ^Server, c: ^Conn) {
 // kernel is still sending.
 @(private)
 forget :: proc(s: ^Server, c: ^Conn, at_the_end: bool) {
-	delete(c.input); delete(c.next)
-	c.input, c.next = {}, {}
-	c.input.allocator, c.next.allocator = s.memory, s.memory
+	buf_delete(&c.input, s.memory); buf_delete(&c.next, s.memory)
 	if at_the_end { h1.done(&c.reader) }
 	if .Send in c.flying && !planted(s, .Answer_Freed_While_Sending) { return }
-	delete(c.out)
-	c.out, c.sent = {}, 0
-	c.out.allocator = s.memory
+	buf_delete(&c.out, s.memory)
+	c.sent = 0
 }
 
 @(private)
 write :: proc(s: ^Server, c: ^Conn) {
 	if .Send in c.flying { return }
-	if c.sent >= len(c.out) {
-		clear(&c.out)
+	if c.sent >= int(c.out.len) {
+		c.out.len = 0
 		c.sent = 0
 		// A body that stays is not copied: it goes out from where it lies, behind its head.
-		if c.still && c.big.left > 0 && (len(c.next) == 0 || planted(s, .Head_Behind_The_Body)) && !c.dead {
+		if c.still && c.big.left > 0 && (c.next.len == 0 || planted(s, .Head_Behind_The_Body)) && !c.dead {
 			data := ([^]u8)(c.big.from)[c.big.at:][:min(c.big.left, s.out_max)]
 			append(&s.ops, io.Op{kind = .Send, fd = c.fd, user = user(s, c, .Send), data = data})
 			c.flying += {.Send}
@@ -654,18 +649,18 @@ write :: proc(s: ^Server, c: ^Conn) {
 			c.moved, c.checked, c.untaken, c.stale = s.now, s.now, max(int), .Untaken in c.flying
 			return
 		}
-		if n := min(c.big.left, s.out_max - len(c.next)); !c.still && n > 0 && !c.dead && room(s, c, &c.next, n) {
-			at := len(c.next)
-			non_zero_resize(&c.next, at + n)
-			c.big.fill(c.big.from, c.big.at, c.next[at:])
+		if n := min(c.big.left, s.out_max - int(c.next.len)); !c.still && n > 0 && !c.dead && room(s, c, &c.next, n) {
+			at := int(c.next.len)
+			c.next.len = u32(at + n)
+			c.big.fill(c.big.from, c.big.at, buf_bytes(c.next)[at:])
 			c.big.at += n
 			c.big.left -= n
 		}
 		c.out, c.next = c.next, c.out
-		if len(c.out) > 0 { c.moved = s.now }
+		if c.out.len > 0 { c.moved = s.now }
 	}
-	if c.sent < len(c.out) && !c.dead {
-		data := c.out[c.sent:]
+	if c.sent < int(c.out.len) && !c.dead {
+		data := buf_bytes(c.out)[c.sent:]
 		when PLANTED {
 			if s.bug == .Two_Sends && len(data) > 1 {
 				append(&s.ops, io.Op{kind = .Send, fd = c.fd, user = user(s, c, .Send), data = data[:len(data) / 2]})
@@ -684,7 +679,7 @@ write :: proc(s: ^Server, c: ^Conn) {
 reading :: proc(s: ^Server, c: ^Conn) {
 	#partial switch c.state {
 	case .Open:
-		full := len(c.input) > s.in_max && !ready(s, c) && !c.last
+		full := int(c.input.len) > s.in_max && !ready(s, c) && !c.last
 		c.paused = full || c.paused && planted(s, .No_Receive_After_A_Pause)
 		// As long as it is armed and nobody is about to end it. A cancel can come too late, and then it needs another one.
 		if full && .Recv in c.flying && .Cancel not_in c.flying && s.now >= c.again {
