@@ -35,7 +35,7 @@ main :: proc() {
 - **A thread for each processor,** and each new connection goes to the one that has the fewest.
 - **Answers that come later.** A handler that has to wait takes a ticket, and any thread gives the answer.
 - **Limits for everything a client can do:** a slow request, a slow reader, a head or a body that is too long, a connection that says nothing. A client is only blamed for its own time: before it has to go, the kernel is asked whether something of it lies there unread.
-- **An idle connection takes 200 bytes** here, and about 4 KB in the kernel.
+- **An idle connection takes 200 bytes** here, and about 4 KB in the kernel. What connections give back is kept for the next ones, up to about 9 MB for each thread.
 - **It ends in order:** after SIGTERM nobody new comes in, and everybody gets the answer that he waits for. One that was killed can start again at once.
 
 ## Quick start
@@ -87,17 +87,17 @@ A router, middleware, cookies, compression and files from a disk are not planned
 
 - **The simulation** ([sim](sim/README.md)) is a kernel, a network and clients that only pretend. It cuts every read and every write, delays, loses, reorders, refuses memory and lets clients disappear, up to 70,000 worlds a second. The same seed is the same world on every machine, so whatever goes wrong goes wrong again.
 - **Mistakes that are put in on purpose.** 76 of them, such as a buffer that goes back twice or a clock that is not stopped. The simulation finds each, half of them within ten worlds. A test that cannot find a mistake is not worth much.
-- **Every way to change 96 small stories** in up to two places: 260,000 in a second. In up to three it is 8.7 million, and that was done once for this release.
+- **Every way to change 96 small stories** in up to two places: 260,000 in a second. In up to three it is 8.6 million, and that was done once for this release.
 - **The pretended kernel is held against the real ones** with 59 questions, such as "a receive waits, five bytes come, then a reset". io_uring, epoll and kqueue have answered them, and the pretended ones know every answer. Each push asks the kernels of GitHub's machines again, and `sim/ask.sh` asks yours.
 - **The parser** gets 150,000 streams of requests, two thirds of them damaged, whole and in pieces of any size. The same bytes have to give the same answer, and a second parser has to agree.
 
-For this release the real thing answered a million requests of clients that cut, send several at once, stop halfway and disappear, on io_uring and epoll with one thread and with four, and every answer was right. [Http11Probe](https://www.http-probe.com), the judge of HttpArena, gives 170 of 170. AddressSanitizer and ThreadSanitizer had nothing to say.
+For this release the real thing answered 1.2 million requests of clients that cut, send several at once, stop halfway and disappear, on io_uring and epoll with one thread and with four, and every answer was right. [Http11Probe](https://www.http-probe.com), the judge of HttpArena, gives 170 of 170. AddressSanitizer and ThreadSanitizer had nothing to say.
 
 **What that does not show:** a real network card, other kernels than Linux 6.12 and 7.0 and macOS 15 and 26, weeks without a pause, and people who want to break in. It is new. Tell us what you find.
 
 ## How fast it is
 
-A small answer on an open connection takes 2.0 µs of a processor with io_uring and 2.5 with epoll, with everything that the kernel does for it (Apple M5, Linux 6.12 in a virtual machine, one thread, 64 clients). Most of that is the kernel's.
+A small answer on an open connection takes 2.0 µs of a processor with io_uring and 2.5 with epoll, with everything that the kernel does for it (Apple M5, Linux 6.12 in a virtual machine, one thread, 64 clients). Most of that is the kernel's. A static file of 64 KB takes 7.7 µs: it goes out without a copy, and without a page fault.
 
 ## How it is made
 
