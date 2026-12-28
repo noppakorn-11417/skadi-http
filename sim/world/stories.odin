@@ -9,7 +9,7 @@ import io "../../io"
 // Each is told four times: with the pretended io_uring and with the pretended epoll, and each of them once with a kernel that says
 // everything at once, and once with one that does or says a single thing for each call. That one also puts what comes into the same buffer,
 // one behind the other.
-TALES   :: 40
+TALES   :: 56
 STORIES :: 4 * TALES
 
 small_story :: proc(w: ^World, number: int) {
@@ -22,7 +22,7 @@ small_story :: proc(w: ^World, number: int) {
 	if w.f.by_ready { w.f.deaf, w.f.idle_talk, w.f.share = 0, 1, 1 }
 	w.config = {
 		slots = 2, buffers = 2, buffer_size = 64, head_max = 160, body_max = 200, extra_max = 100, memo = 1, in_max = 64, out_max = 64,
-		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, knock_us = 5_000, tick = 9,
+		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, shake_us = 10_000, knock_us = 5_000, tick = 9,
 	}
 	w.config.direct_min = 1 if kernel & 1 == 1 else 1 << 30      // half of the kernels send a body that stays from where it lies
 	now, wait, big, echo :: Want_Kind.Now, Want_Kind.Wait, Want_Kind.Big, Want_Kind.Echo
@@ -154,7 +154,87 @@ small_story :: proc(w: ^World, number: int) {
 	case 39: // two lines are watched, and one of them says something in every round
 		say(w, 0, {now})
 		w.f.no_waits, w.f.busybody, w.f.deeds = 1, 4, "664."
+	// With TLS
+	case 40: // two requests at once
+		say(w, 0, {now, now}).ahead = 2
+		speak_tls(w)
+	case 41: // an answer that comes later, in pieces
+		say(w, 0, {wait, big}, true)
+		w.f.send_buffer = 200
+		speak_tls(w)
+	case 42: // the second one comes back with the ticket of the first one, and has to send another key
+		say(w, 0, {now}); say(w, 2000, {now})
+		speak_tls(w, shares = 0)
+	case 43: // new keys between the records
+		say(w, 0, {now, now, now}).ahead = 3
+		w.f.new_keys = 1
+		speak_tls(w, most_records = 1)
+	case 44: // the client reads slowly, and somebody else is asked for an answer, when somebody changes a bit
+		k := say(w, 0, {now, wait, now})
+		k.ahead, k.attack, k.attack_want = 3, .Flip, 2
+		k.eats, k.chews, k.window = 40, 400, 40
+		w.f.send_buffer = 100
+		speak_tls(w)
+	case 45: // the network ends in the middle of a record
+		k := say(w, 0, {now, now})
+		k.attack, k.attack_want = .Cut, 1
+		speak_tls(w)
+	case 46: // a proof that proves nothing, and data that comes too early
+		say(w, 0, {now}).attack = .Wrong_Proof
+		say(w, 200, {now}).attack = .Too_Early
+		speak_tls(w)
+	case 47: // somebody says half a hello, and then nothing. The server has to stop meanwhile
+		say(w, 0, {now}).attack = .Silent
+		say(w, 10, {now})
+		w.f.stop_at = 1200
+		speak_tls(w)
+	case 48: // two doors, and only one of them has TLS. Two clients take the wrong one
+		for door, i in ([4]int{0, 1, 0, 1}) { say(w, i64(50 * i), {now}).door = door }
+		w.f.doors, w.config.slots = 2, 4
+		speak_tls(w, {-1, 0})
+		takes_the_wrong_door(w, 0); takes_the_wrong_door(w, 1)
+		w.clients[1].secure = false
+	case 49: // two doors, each with its own certificates, and somebody brings new ones when the clients come
+		say(w, 0, {now}); say(w, 50, {now}).door = 1; say(w, 300, {now})
+		w.f.doors, w.config.slots = 2, 3
+		speak_tls(w, {0, 1})
+		plan(w, 1150, .Renew, 0); plan(w, 1250, .Renew, 0)
+	case 50: // a ticket of one thread is shown to the other one in the next period, and another one when it is too late
+		say(w, 9000, {now}).stays = 15_000
+		say(w, 21_000, {now}); say(w, 80_000, {now})
+		w.f.threads = 2
+		speak_tls(w, seconds = 20)
+	case 51: // the server has to stop in the middle of a handshake
+		say(w, 0, {now}); say(w, 100, {now, now}).think = 100
+		w.f.stop_at = 1300
+		speak_tls(w)
+	case 52: // a body that stays, for a client that takes a little now and then, and longer than anybody waits for a handshake
+		k := say(w, 0, {big, now})
+		k.eats, k.chews, k.window = 30, 500, 60
+		w.f.send_buffer = 60
+		speak_tls(w)
+	case 53: // three that do not even say hello as they should
+		say(w, 0, {now}).attack = .Rubbish
+		say(w, 100, {now}).attack = .Long_Hello
+		say(w, 200, {now}).attack = .Only_H2
+		w.config.slots = 3
+		speak_tls(w)
+	case 54: // a certificate that does not fit into one record
+		say(w, 0, {now})
+		speak_tls(w, {2, -1})
+	case 55: // a client that takes a byte of the handshake now and then
+		k := say(w, 0, {now})
+		k.eats, k.chews, k.window = 4, 1000, 30
+		w.f.send_buffer = 30
+		speak_tls(w)
 	}
+}
+
+@(private)
+speak_tls :: proc(w: ^World, sets := [MOST_DOORS]int{0, -1}, shares := 1, seconds: i64 = 1000, most_records := 0) {
+	begin_tls(w, 7, sets, true, seconds, most_records)
+	w.f.wall = 1
+	for &c, i in w.clients { if c.name = "a.test"; w.tls.sides[c.door] != nil { speak_as(w, i, 0, shares, 0, 0) } }
 }
 
 @(private)

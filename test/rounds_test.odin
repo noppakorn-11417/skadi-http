@@ -80,14 +80,15 @@ who_is_called_and_when :: proc(t: ^testing.T) {
 		rounds(l, 3)
 		testing.expect_value(t, so_far(&n), "")
 
-		// The end of the other side is something to read, and a closed descriptor is nothing to wait for.
+		// The end of the other side is something to read, and a descriptor that nobody has is nothing to wait for. One that was closed here could
+		// belong to another test by now.
 		posix.recv(here, &byte[0], len(byte), {})
 		skadi.wait_for(l, here, .In, &n, wait)
 		posix.close(there)
 		rounds(l, 3)
 		testing.expect_value(t, so_far(&n), "Ready")
 		posix.close(here)
-		skadi.wait_for(l, here, .In, &n, wait)
+		skadi.wait_for(l, posix.FD(1 << 20), .In, &n, wait)
 		rounds(l, 3)
 		testing.expect_value(t, so_far(&n), "Failed")
 

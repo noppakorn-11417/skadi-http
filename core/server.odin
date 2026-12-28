@@ -9,10 +9,12 @@ package skadi_core
 import "base:intrinsics"
 import "base:runtime"
 import "core:strconv"
+import buf "../buf"
 import due "../due"
 import h1 "../h1"
 import head "../head"
 import io "../io"
+import tls "../tls"
 
 NEVER :: max(i64)
 AGAIN :: 1000   // so long the server waits before it asks a second time to cancel something
@@ -77,9 +79,24 @@ Bug :: enum {
 	Nobody_Told_Of_The_Stop,          // everybody goes when his time is up, as if nothing had happened
 	Nobody_Told_That_Places_Are_Few,  // the same when three of four places are taken
 	Stop_Without_A_Limit,             // the server ends, and somebody takes a byte now and then
+	Stop_Waits_For_The_Dead,          // it ends, and a client is gone that the kernel has said nothing about
 	Shut_Once,                        // a receive may miss that nothing more comes, and then it waits for ever
 	Head_Behind_The_Body,             // a long body that stays goes out, and its head has not been sent yet
 	Short_Body_Taken_For_Whole,       // the same send takes fewer bytes than it got
+	// About TLS.
+	Only_The_First_Record,            // the kernel has given several at once
+	Why_Is_Not_Said,                  // something is wrong, and the client does not hear what
+	Asked_And_Failed,                 // somebody waits for an answer, and by then nobody can be told anything any more
+	Clock_Of_The_Record_Before,       // the time of a request begins with a record that was whole long ago
+	Goodbye_Left_Out,                 // the client cannot know that nobody has cut the line
+	Goodbye_Too_Early,                // an answer is still to come, and nothing may follow a goodbye
+	Handshake_Without_A_Limit,
+	Handshake_Byte_By_Byte,           // it has one, and whoever takes a byte now and then has none
+	Body_In_Plain,                    // a body that stays goes out from where it lies, and nobody has sealed it
+	Wrong_Door_Answers,               // whoever comes to a door with TLS and has none gets his answer all the same
+	Certificate_Of_The_First_Door,    // each door has its own
+	Session_Kept_To_The_End,          // what a connection had for TLS stays until the last completion has come
+	Sealed_Kept_By_The_Idle,          // nothing is to be done, and the memory for what was sent stays
 }
 
 Request :: h1.Request
@@ -116,11 +133,13 @@ Config :: struct {
 	extra_max:   int,     // so many bytes may be around the chunks of a body, besides 8 for each of its bytes
 	in_max:      int,     // so much may wait before the receive is paused
 	out_max:     int,     // so much of the answers may wait before the next request is looked at
+	sides:       []^tls.Side,       // for each door the one that does TLS there. Nothing where everybody can read along
 	idle_us:     i64,
 	request_us:  i64,     // from the first byte of a request to the last one
 	write_us:    i64,     // without any progress
 	linger_us:   i64,     // after the last answer
-	knock_us:    i64,     // when places are scarce: after so much silence the kernel is asked whether a client is still there
+	shake_us:    i64,     // from the moment when somebody came until TLS is through
+	knock_us:    i64,     // when places are scarce, or when the server ends: after so much silence the kernel is asked whether a client is still there
 	stop_us:     i64,     // so long after the stop everybody goes, whatever he waits for. 0: each has only his own limits
 	direct_min:  int,     // a body that stays is sent from where it lies when it is at least this long. 0: 16 KB
 	tick:        uint,    // every limit is good to 1 << tick microseconds
@@ -146,14 +165,16 @@ Conn :: struct {
 	headless: bool,              // only the head of the answer is wanted
 	still:   bool,               // the long body lies where it is, and is sent from there
 	direct:  bool,               // the send that is on its way is from there
+	door:    u16,                // the one it came through
 	turn:    u32,                // so many answers have come later
+	sent:    u32,                // so much of `out` the kernel has taken
 	big:     struct { fill: Fill, from: rawptr, at, left: int },
 	reader:  h1.Reader,          // a request that is not whole
-	input:   Buf,                // what nobody has looked at yet, because the answers before it are not done
-	out:     Buf,                // what the kernel sends. Nobody touches it meanwhile
-	next:    Buf,                // what comes after it
-	sent:    int,
-	began:   i64,                // when the request that is not whole began
+	input:   buf.Buf,                // what nobody has looked at yet, because the answers before it are not done
+	out:     buf.Buf,                // what the kernel sends. Nobody touches it meanwhile
+	next:    buf.Buf,                // what comes after it
+	tls:     ^tls.Session,       // nothing before the first byte is there
+	began:   i64,                // when the request that is not whole began. Until TLS is through: when the client came
 	moved:   i64,                // when the last bytes went out
 	quiet:   i64,                // since when there is nothing to do
 	armed:   i64,                // when the receive was armed last
@@ -181,6 +202,8 @@ Server :: struct {
 	ops:          [dynamic]io.Op,
 	now:          i64,
 	date:         string,        // for the answers, when somebody keeps it up to date
+	clock:        i64,           // the same in seconds, for TLS
+	heres:        []rawptr,      // what this thread has of each of the `sides`
 	stopping:     bool,
 	stopped_at:   i64,
 	busy:         bool,          // a connection is being looked at, or a handler runs. Then nobody may come with something else
@@ -193,7 +216,11 @@ Server :: struct {
 	request:      Request,       // the one that is being answered. All connections share it
 }
 
-make_server :: proc(s: ^Server, config: Config, memory: runtime.Allocator, names: ^head.Names, tables: head.Tables) {
+// What we speak behind TLS, the best one first.
+@(private, rodata) PROTOCOLS := []string{"http/1.1"}
+
+// make_server says false when TLS cannot begin, and then there is only `destroy_server`.
+make_server :: proc(s: ^Server, config: Config, memory: runtime.Allocator, names: ^head.Names, tables: head.Tables) -> bool {
 	s^ = {config = config, memory = memory}
 	if s.direct_min <= 0 { s.direct_min = 16 << 10 }       // a send costs more than copying a short body
 	make_scratch(&s.scratch, 64 << 10, context.allocator)
@@ -206,10 +233,15 @@ make_server :: proc(s: ^Server, config: Config, memory: runtime.Allocator, names
 	s.pool = make([]u8, s.buffers * (s.buffer_size + SLACK))
 	s.ops = make([dynamic]io.Op, 0, 256)
 	for i in 0 ..< s.buffers { append(&s.ops, io.Op{kind = .Give, buffer = u16(i)}) }
+	s.heres = make([]rawptr, len(s.sides))
+	for side, i in s.sides { if side != nil { s.heres[i] = side.begin(side, PROTOCOLS, context.allocator) or_return } }
+	return true
 }
 
 destroy_server :: proc(s: ^Server) {
 	for &c in s.conns { c.flying = {}; forget(s, &c, true) }
+	for here, i in s.heres { if here != nil { s.sides[i].end(s.sides[i], here) } }
+	delete(s.heres)
 	due.destroy_table(&s.soon)
 	delete(s.http.memo)
 	h1.destroy_common(&s.http)
@@ -278,7 +310,7 @@ user :: proc(s: ^Server, c: ^Conn, kind: io.Kind) -> io.User {
 give :: proc(s: ^Server, id: u16) { append(&s.ops, io.Op{kind = .Give, buffer = id}) }
 
 // newcomer is a connection that this server gets. When there is no place for it, or the server ends, it is closed.
-newcomer :: proc(s: ^Server, now: i64, fd: i32) {
+newcomer :: proc(s: ^Server, now: i64, fd: i32, door := 0) {
 	assert(!s.busy, "somebody comes in the middle of something else")
 	s.now, s.busy = now, true
 	defer s.busy = false
@@ -288,7 +320,7 @@ newcomer :: proc(s: ^Server, now: i64, fd: i32) {
 	}
 	c := &s.conns[pop(&s.free)]
 	gen := c.gen
-	c^ = {gen = gen, fd = fd, state = .Open, quiet = s.now}
+	c^ = {gen = gen, fd = fd, state = .Open, door = u16(door), quiet = s.now, began = s.now}
 	s.live += 1
 	if !s.scarce && 4 * s.live >= 3 * s.slots {
 		// From now on those who say nothing are looked at earlier.
@@ -312,7 +344,7 @@ completed :: proc(s: ^Server, c: ^Conn, done: io.Completion) {
 		switch {
 		case done.res > 0:
 			c.unread -= int(done.res)
-			if wanted { take(s, c, buffer_of(s, done.buffer)[done.at:][:done.res]) }
+			if wanted { arrive(s, c, buffer_of(s, done.buffer)[done.at:][:done.res]) }
 		case done.res == 0: c.eof = true
 		case done.res == io.NO_BUFFERS, done.res == io.CANCELED:
 		case done.res == io.INTERRUPTED: if planted(s, .Interrupted_Is_Dead) { c.dead = true }
@@ -336,7 +368,7 @@ completed :: proc(s: ^Server, c: ^Conn, done: io.Completion) {
 			break
 		}
 		if done.res > 0 {
-			c.sent += int(done.res) if !planted(s, .Short_Send_Taken_For_Whole) else int(c.out.len) - c.sent
+			c.sent += u32(done.res) if !planted(s, .Short_Send_Taken_For_Whole) else c.out.len - c.sent
 			c.moved, c.quiet = s.now, s.now
 		} else if done.res != io.INTERRUPTED || planted(s, .Interrupted_Is_Dead) { c.dead = true }
 	case .Shutdown:
@@ -352,20 +384,73 @@ completed :: proc(s: ^Server, c: ^Conn, done: io.Completion) {
 		c.flying -= {.Untaken}
 		stale := c.stale
 		c.stale = false
-		if c.state != .Open || stale || .Send not_in c.flying { break }
+		// A handshake has its time, and a byte now and then does not make that longer. Once we wait for the kernel, which has room and has not said so.
+		up := shaking(s, c) && c.checked >= c.began + s.shake_us && !planted(s, .Handshake_Byte_By_Byte)
+		if c.state != .Open || stale && !up || .Send not_in c.flying { break }
 		// Something has been taken since the last answer. Or all of it: then the kernel has room and has not said so yet, and nobody
 		// can blame the client. An old kernel that does not know the question leaves it to the clock.
 		n := int(done.res)
 		switch {
+		case up && (n != 0 || c.untaken == 0): end(s, c)
 		case n > 0 && n < c.untaken || n == 0 && !planted(s, .Nothing_Left_To_Take) || planted(s, .Every_Answer_Is_Progress): c.moved = c.checked
 		case c.checked >= c.moved + s.write_us: end(s, c)
 		}
-		if n >= 0 { c.untaken = n }
+		if n >= 0 { c.untaken = n if n > 0 || up else max(int) }
 	case .Close:
 		release(s, c)
 		return
 	}
 	advance(s, c)
+}
+
+// side_of is who does TLS for a connection, or nobody.
+@(private)
+side_of :: #force_inline proc(s: ^Server, c: ^Conn) -> ^tls.Side {
+	door := int(c.door) if !planted(s, .Certificate_Of_The_First_Door) else 0
+	return s.sides[door] if door < len(s.sides) else nil
+}
+
+// shaking: somebody has come to a door with TLS, and that is not through yet.
+@(private)
+shaking :: #force_inline proc(s: ^Server, c: ^Conn) -> bool { return (c.tls == nil || !c.tls.open) && side_of(s, c) != nil }
+
+// arrive takes what came from the network. With TLS each record is opened where it lies, and one that is not whole has to wait. Until the first
+// byte is there nobody has taken any memory.
+@(private)
+arrive :: proc(s: ^Server, c: ^Conn, data: []u8) {
+	side := side_of(s, c)
+	if side == nil { take(s, c, data); return }
+	if c.tls == nil {
+		// TLS begins with 22 and never with a letter. So this is somebody who speaks HTTP and has forgotten the s, and he may know why it fails.
+		if data[0] >= 'A' && data[0] <= 'Z' {
+			if planted(s, .Wrong_Door_Answers) { take(s, c, data); return }
+			c.last, c.headless = true, false
+			say(s, c, &{status = 400, type = "text/plain; charset=utf-8", body = transmute([]u8)string("only https is spoken here\n")})
+			return
+		}
+		c.tls = side.accept(side, s.heres[0 if planted(s, .Certificate_Of_The_First_Door) else c.door], s.memory, s.clock)
+		if c.tls == nil { c.dead = true; return }
+	}
+	was, whole := c.tls.partial, false
+	loop: for rest := data; !c.last && !c.dead; whole = true {
+		used, event, text := side.step(c.tls, rest)
+		rest = rest[used:]
+		switch event {
+		case .More: break loop
+		case .Next:
+		case .Data:
+			take(s, c, text)
+			if planted(s, .Only_The_First_Record) { break loop }
+		case .Closed: c.eof = true
+		case .Failed:
+			// Nothing counts any more, only that the other side hears why.
+			c.last, c.big.left, c.next.len = true, 0, 0
+			if !planted(s, .Asked_And_Failed) { c.waiting = false }
+			if planted(s, .Why_Is_Not_Said) { c.dead = true }
+		}
+	}
+	// A request begins with the first byte of its record. The one before it has nothing to do with that.
+	if c.tls.open && c.tls.partial && (whole && !planted(s, .Clock_Of_The_Record_Before) || !was) && !h1.begun(&c.reader) { c.began = s.now }
 }
 
 // take answers the requests that are whole where they are, in the buffer of the kernel, and keeps the rest.
@@ -383,18 +468,18 @@ take :: proc(s: ^Server, c: ^Conn, data: []u8) {
 // room makes room for so many bytes at the end, with more after them that the parser may read. When the memory is refused, the
 // connection ends.
 @(private)
-room :: proc(s: ^Server, c: ^Conn, to: ^Buf, size: int) -> bool {
+room :: proc(s: ^Server, c: ^Conn, to: ^buf.Buf, size: int) -> bool {
 	need := int(to.len) + size + SLACK
-	if need > int(to.cap) && buf_reserve(to, max(need, 2 * int(to.cap)), s.memory) != nil && !planted(s, .Memory_Refused_Not_Noticed) { c.dead = true; return false }
+	if need > int(to.cap) && buf.reserve(to, max(need, 2 * int(to.cap)), s.memory) != nil && !planted(s, .Memory_Refused_Not_Noticed) { c.dead = true; return false }
 	return int(to.len) + size <= int(to.cap)
 }
 
 @(private)
-put :: proc(s: ^Server, c: ^Conn, to: ^Buf, data: []u8) { if room(s, c, to, len(data)) { buf_append(to, data) } }
+put :: proc(s: ^Server, c: ^Conn, to: ^buf.Buf, data: []u8) { if room(s, c, to, len(data)) { buf.append(to, data) } }
 
 // waiting_out is how much of the answers has not been taken by the kernel.
 @(private)
-waiting_out :: proc(c: ^Conn) -> int { return int(c.out.len) - c.sent + int(c.next.len) }
+waiting_out :: proc(c: ^Conn) -> int { return int(c.out.len - c.sent) + int(c.next.len) + (int(c.tls.out.len) if c.tls != nil else 0) }
 
 // ready says whether the next request may be looked at. Its answer has to come after all the others.
 @(private)
@@ -432,6 +517,7 @@ requests :: proc(s: ^Server, c: ^Conn, data: []u8) -> (used: int) {
 handle :: proc(s: ^Server, c: ^Conn, q: ^Request) {
 	r := Response{status = 200, ticket = {s, user(s, c, .None), c.turn + 1}}
 	c.headless = h1.method(q) == "HEAD"
+	q.door, q.tls = int(c.door), c.tls != nil
 	{
 		// What the handler takes from here is gone after its answer.
 		context.temp_allocator = scratch_allocator(&s.scratch)
@@ -474,7 +560,7 @@ complain :: proc(s: ^Server, c: ^Conn, status: int) {
 
 // answers is where the next bytes go: behind what the kernel is sending, and never into it.
 @(private)
-answers :: proc(s: ^Server, c: ^Conn) -> ^Buf {
+answers :: proc(s: ^Server, c: ^Conn) -> ^buf.Buf {
 	if planted(s, .Answer_Moved_While_Sending) && c.next.len == 0 { return &c.out }
 	return &c.next
 }
@@ -529,19 +615,20 @@ advance :: proc(s: ^Server, c: ^Conn) {
 		for !planted(s, .Pipeline_Stops) {
 			if !planted(s, .Next_Request_Waits) { write(s, c) }
 			if c.input.len == 0 || !ready(s, c) { break }
-			used := requests(s, c, buf_bytes(c.input))
-			if c.last { c.input.len = 0 } else if used > 0 { buf_drop(&c.input, used) }
+			used := requests(s, c, buf.bytes(c.input))
+			if c.last { c.input.len = 0 } else if used > 0 { buf.drop(&c.input, used) }
 			if used == 0 { break }
 		}
 		if planted(s, .Pipeline_Stops) && c.input.len > 0 && .Send not_in c.flying && c.quiet != s.now && ready(s, c) {
-			used := requests(s, c, buf_bytes(c.input))
-			buf_drop(&c.input, used)
+			used := requests(s, c, buf.bytes(c.input))
+			buf.drop(&c.input, used)
 		}
 		write(s, c)
 		if c.eof && !c.last && c.input.len == 0 && h1.begun(&c.reader) {
 			// Nothing more comes, and half a request is there. When it is wrong already, the client hears that.
 			c.last = true
-			if status := h1.stopped(&s.http, &c.reader, &s.request); status != 0 { complain(s, c, status); write(s, c) }
+			if status := h1.stopped(&s.http, &c.reader, &s.request); status != 0 { complain(s, c, status) }
+			write(s, c)
 		}
 		done := .Send not_in c.flying && waiting_out(c) == 0 && c.big.left == 0 && !c.waiting && !c.dead
 		if planted(s, .Shutdown_Before_The_End) && c.last && c.big.left == 0 && !c.waiting && c.next.len == 0 { done = true }
@@ -564,21 +651,26 @@ advance :: proc(s: ^Server, c: ^Conn) {
 // kernel is still sending.
 @(private)
 forget :: proc(s: ^Server, c: ^Conn, at_the_end: bool) {
-	buf_delete(&c.input, s.memory); buf_delete(&c.next, s.memory)
+	buf.delete(&c.input, s.memory); buf.delete(&c.next, s.memory)
 	if at_the_end { h1.done(&c.reader) }
+	switch {
+	case c.tls == nil:
+	case at_the_end: if !planted(s, .Session_Kept_To_The_End) || c.flying == {} { c.tls.side.destroy(c.tls); c.tls = nil }
+	case !planted(s, .Sealed_Kept_By_The_Idle): buf.delete(&c.tls.out, s.memory)
+	}
 	if .Send in c.flying && !planted(s, .Answer_Freed_While_Sending) { return }
-	buf_delete(&c.out, s.memory)
+	buf.delete(&c.out, s.memory)
 	c.sent = 0
 }
 
 @(private)
 write :: proc(s: ^Server, c: ^Conn) {
 	if .Send in c.flying { return }
-	if c.sent >= int(c.out.len) {
+	if c.sent >= c.out.len {
 		c.out.len = 0
 		c.sent = 0
 		// A body that stays is not copied: it goes out from where it lies, behind its head.
-		if c.still && c.big.left > 0 && (c.next.len == 0 || planted(s, .Head_Behind_The_Body)) && !c.dead {
+		if c.still && c.big.left > 0 && (c.next.len == 0 || planted(s, .Head_Behind_The_Body)) && !c.dead && (c.tls == nil || planted(s, .Body_In_Plain)) {
 			data := ([^]u8)(c.big.from)[c.big.at:][:min(c.big.left, s.out_max)]
 			append(&s.ops, io.Op{kind = .Send, fd = c.fd, user = user(s, c, .Send), data = data})
 			c.flying += {.Send}
@@ -589,15 +681,15 @@ write :: proc(s: ^Server, c: ^Conn) {
 		if n := min(c.big.left, s.out_max - int(c.next.len)); !c.still && n > 0 && !c.dead && room(s, c, &c.next, n) {
 			at := int(c.next.len)
 			c.next.len = u32(at + n)
-			c.big.fill(c.big.from, c.big.at, buf_bytes(c.next)[at:])
+			c.big.fill(c.big.from, c.big.at, buf.bytes(c.next)[at:])
 			c.big.at += n
 			c.big.left -= n
 		}
-		c.out, c.next = c.next, c.out
+		if c.tls == nil { c.out, c.next = c.next, c.out } else { seal(s, c) }
 		if c.out.len > 0 { c.moved = s.now }
 	}
-	if c.sent < int(c.out.len) && !c.dead {
-		data := buf_bytes(c.out)[c.sent:]
+	if c.sent < c.out.len && !c.dead {
+		data := buf.bytes(c.out)[c.sent:]
 		when PLANTED {
 			if s.bug == .Two_Sends && len(data) > 1 {
 				append(&s.ops, io.Op{kind = .Send, fd = c.fd, user = user(s, c, .Send), data = data[:len(data) / 2]})
@@ -607,8 +699,29 @@ write :: proc(s: ^Server, c: ^Conn) {
 		}
 		append(&s.ops, io.Op{kind = .Send, fd = c.fd, user = user(s, c, .Send), data = data})
 		c.flying += {.Send}
-		c.checked, c.untaken, c.stale = s.now, max(int), .Untaken in c.flying
+		c.stale = .Untaken in c.flying
+		// When the kernel takes our part of a handshake in many pieces, that is one thing and not many.
+		if c.sent == 0 || !shaking(s, c) || planted(s, .Handshake_Byte_By_Byte) { c.checked, c.untaken = s.now, max(int) }
 	}
+}
+
+// seal makes records of what comes next. A body that stays is not copied before that.
+@(private)
+seal :: proc(s: ^Server, c: ^Conn) {
+	x := c.tls
+	if c.next.len > 0 {
+		if !x.side.seal(x, buf.bytes(c.next)) { c.dead = true }
+		c.next.len = 0
+	}
+	if n := min(c.big.left, s.out_max - int(x.out.len)); c.still && n > 0 && !c.dead {
+		if !x.side.seal(x, ([^]u8)(c.big.from)[c.big.at:][:n]) { c.dead = true }
+		c.big.at += n
+		c.big.left -= n
+	}
+	// Who hears no goodbye cannot know whether somebody has cut the line. It goes out together with the last answer.
+	over := c.last || c.eof && c.input.len == 0 && !h1.begun(&c.reader)
+	if over && (!c.waiting && c.big.left == 0 || planted(s, .Goodbye_Too_Early)) && !planted(s, .Goodbye_Left_Out) { x.side.close(x) }
+	c.out, x.out = x.out, c.out
 }
 
 // reading arms the receive when it has ended, and pauses it when too much is waiting.

@@ -101,6 +101,8 @@ Request :: struct {
 	body:    []u8,
 	trailers: []u8,        // the fields behind a body in chunks, each with the end of its line
 	status:  int,          // when it has failed
+	door:    int,          // through which it came, and whether TLS is spoken there. Not from here: whoever calls the handler writes it down
+	tls:     bool,
 }
 
 // step reads on. `used` bytes of `data` are done with, and with More that is all of them.

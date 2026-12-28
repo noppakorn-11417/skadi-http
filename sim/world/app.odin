@@ -32,6 +32,12 @@ app :: proc(q: ^core.Request, r: ^core.Response) {
 	number :: proc(s: string) -> int { x, ok := strconv.parse_int(s, 10); return x if ok else -1 }
 	w := here
 	rest := h1.path(q)
+	if at := strings.last_index_byte(rest, '/'); at > 0 {
+		// The number of a request says whose it is.
+		if id := number(rest[at + 1:]); id >= 0 && id / 16 < len(w.clients) {
+			if c := &w.clients[id / 16]; q.door != c.door || q.tls != (c.tls != nil) { fail(w, "the handler is told that client %d came to door %d, with TLS: %v", id / 16, q.door, q.tls) }
+		}
+	}
 	// Whoever is called may answer somebody else, too. That is one of this server, or of another thread.
 	if len(w.parked) > 0 { answer_the_parked(w) }
 	switch word(&rest) {

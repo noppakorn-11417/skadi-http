@@ -277,7 +277,7 @@ ready_recv :: proc(fd: i32, b: []u8, only_a_look: bool) -> int {
 		n := min(len(b), s.arrived - s.read)
 		copy(b, w.clients[s.client].wire[s.read:][:n])
 		if only_a_look { return n }
-		s.read += n
+		s.read, s.read_at = s.read + n, w.now
 		if w.telling { tell(w, "kernel  gives %d bytes from %d", n, fd) }
 		look(w, s.client)
 		return n
@@ -305,7 +305,7 @@ ready_unread :: proc(fd: i32) -> int {
 ready_untaken :: proc(fd: i32) -> int {
 	w := here
 	sock := client_at(w, fd, "asks what is not taken from")
-	return len(w.socks[sock].stream) - w.socks[sock].delivered if sock >= 0 else io.BAD
+	return untaken(&w.socks[sock]) if sock >= 0 else io.BAD
 }
 
 ready_send :: proc(fd: i32, b: []u8) -> int {

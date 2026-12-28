@@ -32,6 +32,7 @@ Bug :: enum {
 	Answer_Lost,                      // there is no memory for the letter, and the client waits for ever
 	Last_Wishes,                      // what is to be closed at the very end stays open
 	Only_The_First_Is_Told,           // of the stop
+	Clock_Stands_Still,               // the time of day is asked for once, and then no ticket ever gets old
 }
 PLANTED :: #config(SKADI_SIM, false)
 planted :: #force_inline proc "contextless" (c: ^Crew, bug: Bug) -> bool { when PLANTED { return c.bug == bug } else { return false } }
@@ -44,6 +45,7 @@ Config :: struct {
 	ring, dense: bool,              // io_uring, and whether buffers are filled bit by bit
 	doors:       []i32,             // listening sockets
 	wall:        proc() -> i64,     // the time of day in seconds. Without it the answers have no date
+	wall_us:     i64,               // so often it is asked. 0: every 100 ms
 	begins:      Hook,              // before anybody comes in: the program opens what this thread needs, such as its connections to a database
 	closes:      Hook,              // the server has to stop, and nobody new comes. Whoever still needs the thread holds its loop
 	ends:        Hook,              // the last thing. Nobody is called any more after it
@@ -73,7 +75,7 @@ Member :: struct {
 	wishes:     [dynamic]io.Op,     // of the doors
 	stopped_at: i64,
 	date:       [h1.DATE]u8,
-	dated:      i64,
+	again:      i64,                // when the time of day is asked again
 }
 
 // begin makes a member ready, on its own thread. Nobody may call `tick` of its loop before all of them are up. The memory is for the
@@ -81,7 +83,7 @@ Member :: struct {
 begin :: proc(m: ^Member, memory: runtime.Allocator) -> bool {
 	c := m.crew
 	k := &m.core
-	core.make_server(k, c.core, memory, c.names, c.tables)
+	if !core.make_server(k, c.core, memory, c.names, c.tables) { return false }
 	if !loop.start(&m.loop, !c.ring, c.dense, k.pool, k.buffer_size, k.buffer_size + core.SLACK) { return false }
 	m.loop.guest = {m, wake, hand, next, hear}
 	m.loop.bug = c.loop_bug
@@ -199,7 +201,12 @@ say_lost :: proc(x: Lost) {
 wake :: proc(data: rawptr) {
 	m := (^Member)(data)
 	c, now := m.crew, m.loop.now
-	if c.wall != nil && now - m.dated >= 100_000 { m.dated = now; h1.date(m.date[:], c.wall()); m.core.date = string(m.date[:]) }
+	if c.wall != nil && now >= m.again {
+		m.again, m.core.clock = now + (c.wall_us if c.wall_us > 0 else 100_000), c.wall()
+		if planted(c, .Clock_Stands_Still) { m.again = NEVER }
+		h1.date(m.date[:], m.core.clock)
+		m.core.date = string(m.date[:])
+	}
 	if !m.core.stopping && intrinsics.atomic_load_explicit(&c.stopping, .Seq_Cst) {
 		m.stopped_at = now
 		core.stop(&m.core)
@@ -290,4 +297,4 @@ place :: proc(m: ^Member, x: Newcomer) {
 }
 
 @(private)
-receive :: proc(m: ^Member, x: Newcomer) { core.newcomer(&m.core, m.loop.now, x.fd) }
+receive :: proc(m: ^Member, x: Newcomer) { core.newcomer(&m.core, m.loop.now, x.fd, int(x.door)) }

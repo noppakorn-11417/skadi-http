@@ -4,18 +4,22 @@
 cd "$(dirname "$0")"; ODIN=${ODIN:-odin}; out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; start=$SECONDS
 step() { # name: says OK and the last line, or FAILED and everything
   local t=$SECONDS
-  if "$1" > "$out/$1.all" 2>&1; then printf '%-10s OK      %3d s  %s\n' "$1" $((SECONDS - t)) "$(grep -v '^$' "$out/$1.all" | tail -1 | cut -c1-140)"
-  else printf '%-10s FAILED  %3d s\n' "$1" $((SECONDS - t)); tail -40 "$out/$1.all"; touch "$out/bad"; fi > "$out/$1.said"
+  if "$1" > "$out/$1.all" 2>&1; then printf '%-12s OK      %3d s  %s\n' "$1" $((SECONDS - t)) "$(grep -v '^$' "$out/$1.all" | tail -1 | cut -c1-140)"
+  else printf '%-12s FAILED  %3d s\n' "$1" $((SECONDS - t)); tail -40 "$out/$1.all"; touch "$out/bad"; fi > "$out/$1.said"
 }
 together() { local name; for name in "$@"; do step "$name" & done; wait; for name in "$@"; do cat "$out/$name.said"; done; }
 
 compiles() {
-  for p in . blocks head h1 io due core door ready engine loop crew; do $ODIN check $p -no-entry-point -vet || return 1; done
-  for target in linux_amd64 linux_arm64 darwin_arm64; do $ODIN check . -no-entry-point -vet -target:$target || return 1; done
-  for p in examples/* test/judge sim/litmus sim/cost; do $ODIN check $p -vet || return 1; done
+  for p in . blocks buf head h1 io due core door ready engine loop crew tls tls13 openssl crypt crypt/[!c]* test/papers; do $ODIN check $p -no-entry-point -vet || return 1; done
+  for target in linux_amd64 linux_arm64 darwin_arm64; do $ODIN check examples/https -vet -target:$target || return 1; done
+  for p in examples/* test/judge test/clients/odin sim/litmus sim/cost; do $ODIN check $p -vet || return 1; done
   echo "for this system, for Linux and for macOS"
 }
-library()    { $ODIN test test -vet -define:ODIN_TEST_FANCY=false -out:"$out/tests" 2>&1 | tee "$out/tests.txt" | grep -v INFO; grep -q "All tests were successful" "$out/tests.txt"; }
+tests()      { $ODIN test $1 -vet $2 -define:ODIN_TEST_FANCY=false -out:"$out/$3" 2>&1 | tee "$out/$3.txt" | grep -v INFO; grep -q "All tests were successful" "$out/$3.txt"; }
+library()    { tests test "" tests; }
+cryptography() { tests test/crypt -o:speed crypt; }
+tls()        { tests test/tls -o:speed tls; }
+rules()      { $ODIN build test/rules -vet -o:speed -define:SKADI_PRETENDED=true -out:"$out/rules" && "$out/rules"; }
 cuts()       { $ODIN build sim/cuts -vet -o:speed -define:COUNT=true -define:SKADI_SIM=true -out:"$out/cuts" && "$out/cuts" 1 5; }
 times()      { $ODIN build sim/due -vet -o:speed -out:"$out/due" && "$out/due"; }
 bell()       { $ODIN build sim/bell -vet -o:speed -out:"$out/bell" && "$out/bell" && echo "nothing is lost in any order, and without one of its fences something is"; }
@@ -28,7 +32,7 @@ epoll()      { "$out/sim" litmus sim/answers-epoll.txt ready; }
 kqueue()     { "$out/sim" litmus sim/answers-kqueue.txt ready; }
 mistakes()   { sim/mistakes.sh "$out/sim" 20; }
 
-together compiles cuts times bell simulation
+together compiles cuts times bell simulation cryptography rules tls
 together library                                   # it looks at the clock, so nothing else runs meanwhile
 if [ -x "$out/sim" ]; then
   together again io_uring epoll kqueue

@@ -14,6 +14,7 @@ import head "../../head"
 import io "../../io"
 import loop "../../loop"
 import ready "../../ready"
+import tls "../../tls"
 
 // Faults says what this world is like. Each run has some of them, and not all: a world in which everything goes wrong
 // hides the mistakes that need something to go right.
@@ -56,6 +57,8 @@ Faults :: struct {
 	busybody:       int,   // so many things somebody does with the loops: busybody.odin
 	deeds:          string,// and what these are, unless chance wants something else. One digit for each, and a point: the rest comes when he is called
 	holds:          int,   // percent of the threads that are still needed when the server has to stop
+	new_keys:       int,   // percent of the records of a client before which it takes new keys
+	wall:           i64,   // so late the time of day may be that a thread knows
 }
 
 MOST_THREADS :: 3
@@ -109,6 +112,8 @@ World :: struct {
 	bare:       core.Server,     // for litmus.odin, where nobody serves anybody
 	memory:     Memory,          // for the connections. It may refuse
 	papers:     Memory,          // for the letters from one thread to the other
+	drawer:     Memory,          // for the certificates
+	tls:        Tls_World,
 	now:        i64,
 	order:      u32,
 	heap:       [dynamic]Event,
@@ -155,14 +160,16 @@ make_world :: proc() -> ^World {
 	low, high := head.tables()
 	w.tables = {transmute(simd.u8x16)low, transmute(simd.u8x16)high}
 	w.names = head.names_make()
-	for m, i in ([2]^Memory{&w.memory, &w.papers}) {
-		room, err := virtual.reserve_and_commit(4 << 20 if i == 0 else 1 << 20)
+	for m, i in ([3]^Memory{&w.memory, &w.papers, &w.drawer}) {
+		room, err := virtual.reserve_and_commit(4 << 20 if i != 1 else 1 << 20)
 		assert(err == nil)
 		m.room = room
 		sanitizer.address_poison(room)
 		m.blocks = make([dynamic]Block, 0, 1024)
 		m.c = &w.c
 	}
+	w.memory.data, w.memory.look = w, has_a_secret
+	w.tls.seals, w.tls.records, w.tls.secrets = make(map[[2]u64]bool), make(map[u64]int), make(map[u64]bool)
 	w.c.taken, w.c.among = make([dynamic]u32, 0, 4096), make([dynamic]u32, 0, 4096)
 	// Whatever grows here may do so while the server runs, and that one has another allocator.
 	keep_its_memory(w^)
@@ -204,8 +211,12 @@ enter :: proc(w: ^World, who: int) -> (was: int) {
 	was = w.t.number if w.t != nil else -1
 	w.t = &w.sides[who] if who >= 0 else nil
 	loop.stand_in(&w.t.m.loop if who >= 0 && w.t.m != nil && w.t.m.is_up && !w.t.over else nil)
+	with_mistakes(w, who >= 0)
 	return
 }
+
+// Both sides of TLS are the same package, and only the server has the mistake that was put in.
+with_mistakes :: proc(w: ^World, on: bool) { when tls.PLANTED { tls.bug = w.bug.tls if on else .None } }
 
 // A world has an end, and in 2 ms only so much can happen.
 LIMIT   :: 200_000
@@ -239,7 +250,7 @@ clean :: proc(w: ^World) {
 	for &c in w.clients { delete(c.script); delete(c.wants); delete(c.wire) }
 	clear(&w.socks); clear(&w.clients)
 	strings.builder_reset(&w.story)
-	memory_reset(&w.memory); memory_reset(&w.papers)
+	memory_reset(&w.memory); memory_reset(&w.papers); memory_reset(&w.drawer)
 	here, w.t = w, nil
 	loop.stand_in(nil)
 }
@@ -250,7 +261,15 @@ run :: proc(w: ^World, bug: Mistake, scene: proc(w: ^World)) -> string {
 	clean(w)
 	w.f.threads, w.f.doors = 1, 1
 	scene(w)
+	live(w, bug)
+	if w.tls.on { end_tls(w) }
+	return w.failure
+}
+
+@(private)
+live :: proc(w: ^World, bug: Mistake) {
 	w.f.threads, w.f.doors = max(w.f.threads, 1), max(w.f.doors, 1)
+	if w.tls.on { w.config.sides = w.tls.sides[:w.f.doors] }
 	w.config.bug, w.config.h1_bug, w.config.handler, w.bug = bug.core, bug.h1, app, bug
 	refuse := w.f.refuse
 	w.deeds = w.f.busybody
@@ -263,6 +282,7 @@ run :: proc(w: ^World, bug: Mistake, scene: proc(w: ^World)) -> string {
 	w.all = {
 		core = w.config, ring = !w.f.by_ready, dense = w.f.dense, doors = doors[:w.f.doors], begins = begins, closes = closes, ends = ends,
 		bug = bug.crew, loop_bug = bug.loop, door_bug = bug.door, members = w.members, names = &w.names, tables = w.tables,
+		wall = wall if w.tls.on else nil, wall_us = w.f.wall,
 	}
 	for &m, i in w.members {
 		t := &w.sides[i]
@@ -270,35 +290,36 @@ run :: proc(w: ^World, bug: Mistake, scene: proc(w: ^World)) -> string {
 		t.m, t.server = &m, &m.core
 		// Nobody goes round before all of them are there.
 		w.t, t.running = t, true
-		if !crew.begin(&m, allocator_of(&w.memory)) { fail(w, "a thread does not begin"); return w.failure }
-		loop.stand_in(nil)
-		w.t = nil
+		with_mistakes(w, true)
+		if !crew.begin(&m, allocator_of(&w.memory)) { fail(w, "a thread does not begin"); return }
+		enter(w, -1)
 	}
 	for &t in w.sides[:w.f.threads] { t.running = false }
 	for i in 0 ..< (w.f.busybody + 2) / 3 { plan(w, w.now + i64(pick(&w.c, 60_000) if !w.c.small else 200 * pick(&w.c, 2)), .Tell, i) }
 	defer {
+		with_mistakes(w, true)
 		for &m, i in w.members { w.t = &w.sides[i]; crew.destroy(&m); w.t.m, w.t.server = nil, nil }
 		w.t = nil
 		loop.stand_in(nil)
+		with_mistakes(w, false)
 	}
-	w.memory.refuse = refuse
-	w.papers.refuse = refuse
+	w.memory.refuse, w.papers.refuse, w.drawer.refuse = refuse, refuse, refuse
 	for &t in w.sides[:w.f.threads] { wake(w, &t, w.now) }
 
 	go_on(w)
-	if w.failure != "" { return w.failure }
+	if w.failure != "" { return }
 	for &c, i in w.clients {
 		if c.stuck_at >= 0 && c.eaten >= c.stuck_at && c.state == .Talking && w.socks[c.sock].accepted > 0 {
 			// It never reads again. The server has to let go of it all the same.
-			if !w.socks[c.sock].gone { fail(w, "the server holds client %d, which does not read any more", i); return w.failure }
+			if !w.socks[c.sock].gone { fail(w, "the server holds client %d, which does not read any more", i); return }
 			continue
 		}
 		if c.state != .Done && !(w.stopped_at > 0 && (c.state == .Coming || w.socks[c.sock].accepted == 0)) {
 			fail(w, "nothing happens any more, and client %d still waits, with %d of %d answers", i, c.answered, len(c.wants))
-			return w.failure
+			return
 		}
 	}
-	if !promises_at_the_end(w) { return w.failure }
+	if !promises_at_the_end(w) { return }
 	if w.stopped_at == 0 {
 		plan(w, w.now + 1, .Stop, 0)
 		go_on(w)
@@ -320,7 +341,6 @@ run :: proc(w: ^World, bug: Mistake, scene: proc(w: ^World)) -> string {
 		}
 		for fd in w.fds { if fd != NOBODY { fail(w, "a descriptor is left open"); break } }
 	}
-	return w.failure
 }
 
 go_on :: proc(w: ^World) {
@@ -364,6 +384,7 @@ happen :: proc(w: ^World, e: Event) {
 		c.at = max(i64)
 		append(&w.backlogs[c.door], c.sock)
 		if w.telling { tell(w, "client %d connects", e.who) }
+		if c.secure { tls_begin(w, int(e.who)) }
 		for &f, i in w.flights { if f.used && !f.planned && f.op.kind == .Accept && int(f.op.fd) == LISTENER - c.door { go_again(w, i) } }
 		has_news(w, LISTENER - c.door)
 		look(w, int(e.who))
@@ -381,9 +402,17 @@ happen :: proc(w: ^World, e: Event) {
 			return
 		}
 		for &k in c.wants {
-			if k.first == 0 && int(e.n) > k.begin { k.first = w.now }
-			if k.last == 0 && int(e.n) >= k.end { k.last = w.now }
+			if k.first == 0 && k.begun && int(e.n) > k.from { k.first = w.now }
+			if k.last == 0 && k.to > 0 && int(e.n) >= k.to { k.last = w.now }
+			if k.keys.to == k.keys.from { continue }
+			if k.keys.first == 0 && int(e.n) > k.keys.from { k.keys.first = w.now }
+			if k.keys.last == 0 && int(e.n) >= k.keys.to { k.keys.last = w.now }
 		}
+		if c.greeted_at == 0 && int(e.n) >= c.greeting { c.greeted_at = w.now }
+		if c.shook && c.shaken_at == 0 && int(e.n) >= c.shaken { c.shaken_at = w.now; judge_the_handshake(w, s) }
+		if c.attacked && !c.struck && int(e.n) >= c.strikes { c.struck, c.struck_at = true, w.now }
+		if c.only_a_word && int(e.n) >= len(c.wire) { s.ended_at = w.now }
+		if s.first_at == 0 { s.first_at = w.now }
 		s.arrived, s.arrived_at = max(s.arrived, int(e.n)), w.now
 		w.calm = false
 		poke(w, int(e.who), .Recv)
@@ -430,6 +459,7 @@ happen :: proc(w: ^World, e: Event) {
 	case .Answer: answer_it(w, int(e.who))
 	case .Line: line_goes_on(w, int(e.who), int(e.n))
 	case .Tell: tell_somebody(w, int(e.who))
+	case .Renew: renew(w, int(e.who))
 	case .Stop:
 		if w.stopped_at > 0 { return }
 		w.stopped_at = w.now
@@ -439,7 +469,7 @@ happen :: proc(w: ^World, e: Event) {
 			if c.state == .Coming { continue }
 			k := w.socks[c.sock]
 			if k.gone { continue }
-			if c.broke || c.written != k.read || c.eaten != len(k.stream) || c.answered < len(c.wants) && c.wants[c.answered].begun { w.calm = false }
+			if c.broke || c.attacked || c.tls != nil && c.shaken_at == 0 || c.written != k.read || c.eaten != len(k.stream) || c.answered < len(c.wants) && c.wants[c.answered].begun { w.calm = false }
 		}
 		if w.telling { tell(w, "server  has to stop") }
 		crew.stop(&w.all)
@@ -511,7 +541,13 @@ hear_the_kernel :: proc(w: ^World) {
 		t.pending = nil
 	}
 	if w.failure != "" { return }
-	for c in done { if .Buffer in c.flags { t.owner[c.buffer] = .Server; if w.f.dense { t.shares[c.buffer] += 1 } } }
+	for c in done {
+		if .Buffer in c.flags { t.owner[c.buffer] = .Server; if w.f.dense { t.shares[c.buffer] += 1 } }
+		if c.user.kind == .Recv && c.res > 0 { if k := socket_of(w, c.user.slot); k != nil {
+			k.known += int(c.res)
+			if x := &w.clients[k.client]; x.attacked && k.knows_at == 0 && k.known >= x.strikes { k.knows_at = w.now }
+		} }
+	}
 	context.allocator = runtime.panic_allocator()
 	t.phase += 1
 	loop.hear(&t.m.loop, done)
@@ -567,15 +603,24 @@ judge_the_round :: proc(w: ^World) {
 			}
 		}
 		if c.state != .Free && c.state != .Open && int(c.input.len) + int(c.next.len) > 0 { fail(w, "a connection that has come to its end holds %d bytes", int(c.input.len) + int(c.next.len)); return }
+		if c.tls != nil { judge_a_session(w, &c) }
+		// Whoever waits for its client holds no memory, but for a request or a record that is not whole.
+		left := int(c.out.len - c.sent) + int(c.next.len) + int(c.input.len) + c.big.left + (int(c.tls.out.len) if c.tls != nil else 0)
+		if c.state == .Open && !c.dead && !c.waiting && .Send not_in c.flying && left == 0 {
+			if n := c.out.cap + c.next.cap + c.input.cap + (c.tls.out.cap if c.tls != nil else 0); n > 0 { fail(w, "a connection that has nothing to do holds %d bytes", n) }
+		}
+		if w.failure != "" { return }
 	}
+	if w.tls.on { judge_the_certificates(w) }
 	if i := core.nobody_looks(t.server); i >= 0 { fail(w, "nobody looks at connection %d when its time is up", i); return }
 	t.scarce_at = min(t.scarce_at, w.now) if 4 * t.server.live >= 3 * t.server.slots else max(i64)
 	for &c in t.server.conns {
 		// Of a request that is not whole, no more is kept than a request may have.
 		if p := c.reader.part; p != nil && (len(p.text) > w.config.head_max || len(p.body) > w.config.body_max) { fail(w, "%d and %d bytes are kept of one request", len(p.text), len(p.body)); return }
 		if c.state != .Open || w.f.slow > 0 || w.stalled || w.f.part > 0 || w.f.busy > 0 { continue }
-		// A kernel that is never late ends a receive at once. Then only what was on its way can come on top of what may wait.
-		limit := w.config.in_max + w.config.buffers * w.config.buffer_size + w.f.receive_buffer
+		// A kernel that is never late ends a receive at once. Then only what was on its way can come on top of what may wait. With TLS a whole
+		// record is opened at once, and no script is longer than this.
+		limit := w.config.in_max + w.config.buffers * w.config.buffer_size + w.f.receive_buffer + (6000 if c.tls != nil else 0)
 		if int(c.input.len) > limit { fail(w, "%d bytes wait for one connection, and %d are allowed", int(c.input.len), limit); return }
 	}
 	if n := len(t.server.ops); w.f.settle && len(t.queue) == 0 && len(t.m.loop.later) == 0 && !core.nothing_left(t.server) { fail(w, "the server had not done everything: %v is still to do", t.server.ops[n].kind); return }
@@ -622,7 +667,7 @@ chaos :: proc(w: ^World) {
 	w.config = {
 		slots = often(c, 8, 4, 2, 1), buffers = often(c, 8, 4, 2, 1), buffer_size = often(c, 512, 128, 32, 7),
 		head_max = 160, body_max = 200, extra_max = 100, memo = often(c, 2, 0, 4), in_max = often(c, 1024, 256, 64), out_max = often(c, 1024, 256, 64),
-		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, knock_us = 5_000, tick = uint(often(c, 9, 7, 0)),
+		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, shake_us = 10_000, knock_us = 5_000, tick = uint(often(c, 9, 7, 0)),
 	}
 	w.config.stop_us = i64(often(c, 0, 0, 30_000, 8_000))
 	w.config.direct_min = often(c, 1, 1, 100, 1 << 30)      // whether a body that stays is copied all the same
@@ -659,6 +704,26 @@ chaos :: proc(w: ^World) {
 	}
 	w.f.per_call, w.f.dense = often(c, 0, 0, 1, 2, 4), pick(c, 2) == 1
 	if pick(c, 3) == 1 { w.f.by_ready, w.f.deaf, w.f.idle_talk, w.f.share, w.f.mac = true, 0, percent(c), often(c, 0, 1, 2, 4), pick(c, 2) == 1 }
+	if pick(c, 2) == 0 { return }
+
+	// Some doors have TLS, and somebody brings new certificates now and then.
+	sets := [MOST_DOORS]int{often(c, 0, 0, 0, 0, 1, 1, 1, 2), often(c, -1, 0, 0, 1)}
+	if w.f.doors > 1 && pick(c, 4) == 1 { sets = {-1, max(sets[1], 0)} }
+	begin_tls(w, pick(c, 1 << 30), sets, pick(c, 2) == 1, i64(often(c, 1000, 20, 3)), often(c, 0, 4, 1))
+	w.f.wall, w.f.new_keys = i64(often(c, 1, 1000, 5000)), percent(c)
+	for i in 0 ..< count {
+		k := &w.clients[i]
+		if w.tls.sides[k.door] == nil { if pick(c, 8) == 1 { takes_the_wrong_door(w, i) }; continue }
+		if pick(c, 12) == 1 { takes_the_wrong_door(w, i); continue }
+		if pick(c, 5) == 1 {
+			k.attack = Attack(1 + pick(c, len(Attack) - 1))
+			if k.attack >= .Flip { k.attack_want = pick(c, len(k.wants)) }
+		}
+		k.name = NAMES[often(c, 0, 0, 0, 1, 1, 2, 3, 0, 1, 4)]
+		speak_as(w, i, pick(c, 4), often(c, 1, 1, 2, 0), pick(c, 3), pick(c, 3))
+		if k.breaks_at >= 0 { k.breaks_at = pick(c, len(k.script) + 400) }
+	}
+	if pick(c, 3) == 1 { for _ in 0 ..< 1 + pick(c, 4) { plan(w, w.now + i64(pick(c, 60_000)), .Renew, pick(c, w.f.doors)) } }
 }
 
 // kind is the world of a usual test: a good network, a kernel that does everything at once, and clients that say one
@@ -668,11 +733,13 @@ kind :: proc(w: ^World) {
 	w.f = {lag = 20, tolerance = 2000, net = 20, descriptors = 32, send_buffer = 4096, receive_buffer = 4096, big = 3000, asks_to_close = 20, threads = 1 + pick(c, 2), database = true, busybody = 10}
 	w.config = {
 		slots = 8, buffers = 8, buffer_size = 512, head_max = 160, body_max = 200, extra_max = 100, memo = 2, in_max = 1024, out_max = 1024,
-		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, knock_us = 5_000, tick = 9,
+		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, shake_us = 10_000, knock_us = 5_000, tick = 9,
 	}
+	if pick(c, 2) == 1 { begin_tls(w, pick(c, 1 << 30), {0, -1}, false, 1000, 0); w.f.wall = 100 }
 	for i in 0 ..< 1 + pick(c, 6) {
-		append(&w.clients, Client{breaks_at = -1, stuck_at = -1, ahead = 1 + pick(c, 3), pace = 1 << 20, eats = 1 << 20, window = 4096})
+		append(&w.clients, Client{breaks_at = -1, stuck_at = -1, ahead = 1 + pick(c, 3), pace = 1 << 20, eats = 1 << 20, window = 4096, name = "a.test"})
 		write_script(w, i, 1 + pick(c, 5))
+		if w.tls.on { speak_as(w, i, 0, 1, 0, 0) }
 		plan(w, w.now + i64(pick(c, 2000)), .Connect, i)
 	}
 }

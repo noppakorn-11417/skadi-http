@@ -17,6 +17,7 @@ package skadi
 import core "core"
 import h1 "h1"
 import head "head"
+import tls "tls"
 
 Request  :: core.Request
 Response :: core.Response
@@ -37,7 +38,8 @@ query :: h1.query
 // host is for whom the request is, with the port if there is one.
 host :: h1.host
 
-// The body of a request is q.body, whole and without the chunks.
+// The body of a request is q.body, whole and without the chunks. q.door is the number of the door through which it came, and q.tls says whether TLS is
+// spoken there.
 
 // header finds a field of the request, or adds one to the answer. The name does not care about large letters. When a field came more
 // than once this is the first one, and `field` gives all of them by number, of which there are q.count.
@@ -102,6 +104,32 @@ unescape :: proc(s: string, in_query := false, allocator := context.temp_allocat
 	}
 	return string(b[:n])
 }
+
+// ---- TLS ----
+
+// Side does TLS for a door. There are two that make one: tls13/ is our own, and openssl/ asks the library of that name. Both have
+//
+//	server :: proc(config: tls.Config) -> (side: ^tls.Side, err: tls.Error)
+//
+// and which one a program has says its import:
+//
+//	import "skadi/tls13"
+//
+//	certificate, _ := skadi.read_certificate("chain.pem", "key.pem")
+//	side, err := tls13.server({certificates = {certificate}})
+//	skadi.serve({handler = answer, doors = {{port = 443, tls = side}}})
+//
+// The side belongs to the program, and may be at many doors and in many servers. `side.free(side)` is for when none of them has it any more.
+Side        :: tls.Side
+Certificate :: tls.Certificate
+TLS_Error   :: tls.Error
+
+read_certificate   :: tls.read_certificate
+delete_certificate :: tls.delete_certificate
+
+// renew gives a side other certificates while it works: whoever comes from now on gets them, and nobody is interrupted. It may be called from any
+// thread. When they are not good, those that are there stay.
+renew :: proc(side: ^Side, certificates: []Certificate) -> TLS_Error { return side.renew(side, certificates) }
 
 // ---- What the server says ----
 

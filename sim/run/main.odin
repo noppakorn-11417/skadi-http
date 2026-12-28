@@ -64,7 +64,12 @@ began: time.Tick
 crashed :: proc "c" (sig: i32) {
 	context = runtime.default_context()
 	fmt.printfln("%-30v %10d %9.1f   seed %d: the server crashes, signal %d", hunting.name, seed_now, time.duration_milliseconds(time.tick_since(began)), seed_now, sig)
-	os.exit(0)
+	os.exit(1 if is_right(hunting) else 0)
+}
+// Whoever puts a mistake in has found it as well when the server crashes. And without one we want to know in which world.
+tell_of_a_crash :: proc(bug: Mistake) {
+	hunting, began = bug, time.tick_now()
+	for sig in ([?]i32{4, 5, 6, 8, 10, 11}) { signal(sig, crashed) }
 }
 
 // capped gives no piece of memory that is larger than 64 MB. A mistake that is put in can make something grow without an end, and
@@ -239,6 +244,7 @@ main :: proc() {
 	case "run":
 		job := Job{next = i64(number(2, 1)), bug = mistake_of(4), stop_at_first = at_first}
 		job.last = job.next + i64(number(3, 100_000))
+		tell_of_a_crash(job.bug)
 		took := many(&job, THREADS)
 		slice.sort_by(job.found[:], proc(a, b: Found) -> bool { return a.seed < b.seed })
 		kinds: map[string]int
@@ -268,9 +274,7 @@ main :: proc() {
 		for x in world.every_mistake() { fmt.println(x.name) }
 	case "hunt":
 		bug := mistake_of(2)
-		hunting, began = bug, time.tick_now()
-		// A server that crashes has been found as well.
-		for sig in ([?]i32{4, 5, 6, 8, 10, 11}) { signal(sig, crashed) }
+		tell_of_a_crash(bug)
 		job := Job{next = 1, last = max(i64) / 2, bug = bug, stop_at_first = true, until = time.tick_add(time.tick_now(), time.Duration(number(3, 5)) * time.Second)}
 		took := many(&job, THREADS)
 		if len(job.found) == 0 {

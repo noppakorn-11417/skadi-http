@@ -2,6 +2,8 @@ package world
 
 import "core:fmt"
 import "core:strings"
+import "../../crypt"
+import "../../tls13"
 
 // A client has a script, which is all that it will ever send, and knows which answers have to come. It judges what it
 // gets byte by byte, and when the connection ends too early it asks whether the server had a right to do that.
@@ -14,14 +16,19 @@ Want :: struct {
 	n:           int,       // the size of the body that has to come
 	status:      int,
 	begin, end:  int,       // its bytes in the script
-	begun:       bool,      // the first of them is on its way
+	from, to:    int,       // and on the wire, once they are there. With TLS the records around them
+	begun:       bool,      // the first of them is there
 	close:       bool,      // the client asks for the connection to end after it
 	first, last: i64,       // when its first and its last byte came to the machine of the server
 	pause:       int,       // from here in the script on, it waits for a word of the server before it says the rest. 0: it does not wait
 	go_on:       bool,      // that word was there, or it has waited for long enough
 	heard:       bool,      // the word was there
 	asked_at:    i64,       // since when it waits
+	keys:        Span,      // the new keys that the client takes right before it: a record that is no request
 }
+
+// Span is a record on the wire, and when its first and its last byte came to the machine of the server.
+Span :: struct { from, to: int, first, last: i64 }
 
 Client_State :: enum u8 { Coming, Talking, Done }
 
@@ -45,7 +52,8 @@ Client :: struct {
 	breaks_at: int,         // it is gone all of a sudden after so many bytes. -1: never
 	stuck_at:  int,         // it never reads again after so many bytes. -1: always reads
 	// how far it is
-	wire:      [dynamic]u8, // what goes over the network: so much of the script as it may say
+	said:      int,         // so much of the script is on the wire
+	wire:      [dynamic]u8, // what goes over the network: the script, or records
 	written:   int,         // and so much of it has gone
 	eaten:     int,
 	answered:  int,
@@ -70,6 +78,35 @@ Client :: struct {
 	// for the judge
 	moved_at:  i64,         // when bytes came last, or began to wait
 	worst:     i64,         // the longest time that bytes waited for this client
+	// with TLS
+	secure:      bool,        // it speaks TLS
+	mine:        tls13.Config,
+	tls:         ^tls13.Conn,
+	name:        string,      // for whom it wants a certificate
+	wallet:      Wallet,
+	offered:     bool,        // it has shown a ticket, which belongs to this suite
+	offers:      crypt.Suite,
+	shook:       bool,        // the handshake is through, as the client sees it
+	greeted_by:  i64,         // when the last word of the server's part came
+	shaken:      int,         // where its part of the handshake ends on the wire
+	shaken_at:   i64,         // when that was there
+	greeting:    int,         // the same for its hello
+	greeted_at:  i64,
+	goodbye:     bool,        // the server has said that nothing more comes
+	record:      int,         // where its last record begins
+	new_keys:    int,         // so often the server has taken new keys
+	wants_keys:  bool,        // it has asked for that, by then so often, and so much was said
+	old_keys:    int,
+	asked_keys:  int,
+	attack:      Attack,
+	attack_want: int,         // from this request on nothing may be answered
+	attacked:    bool,
+	strikes:     int,         // where the attack ends on the wire
+	struck:      bool,        // and it is there
+	struck_at:   i64,
+	only_a_word: bool,        // it says goodbye, and leaves it to the server to end the connection
+	told:        bool,        // the server has said why it ends the connection
+	cut:         bool,        // the network ends without a goodbye
 }
 
 look :: proc(w: ^World, who: int, at: i64 = 0) {
@@ -91,7 +128,7 @@ act :: proc(w: ^World, who: int) {
 	stuck := c.stuck_at >= 0 && c.eaten >= c.stuck_at
 	if w.now >= c.read_at && !stuck {
 		if n := min(s.delivered - c.eaten, c.eats, c.stuck_at - c.eaten if c.stuck_at >= 0 else max(int)); n > 0 {
-			hear(w, who, s.stream[c.eaten:][:n])
+			if c.tls != nil { tls_hear(w, who, s.stream[c.eaten:][:n]) } else { hear(w, who, s.stream[c.eaten:][:n]) }
 			if w.failure != "" { return }
 			c.eaten += n
 			c.read_at = w.now + c.chews
@@ -106,12 +143,11 @@ act :: proc(w: ^World, who: int) {
 		return
 	}
 
-	quiet := c.ended || c.closing || c.saw_reset
+	quiet := c.ended || c.closing || c.goodbye || c.told || c.saw_reset
 	if w.now >= c.write_at && !quiet {
 		// What may be said now goes onto the wire, and from there into the network, cut as it comes.
-		if n := may_say(c); c.written == len(c.wire) && n > len(c.wire) {
-			for &k in c.wants { if k.begin >= len(c.wire) && k.begin < n { k.begun = true } }
-			append(&c.wire, ..c.script[len(c.wire):n])
+		if n := may_say(c); c.written == len(c.wire) && n > c.said {
+			if c.attack >= .Flip && c.said == c.wants[c.attack_want].begin { attack_now(w, who) } else { say_up_to(w, who, n) }
 		}
 		if c.written < len(c.wire) {
 			n := min(len(c.wire) - c.written, c.pace, w.f.receive_buffer - (c.written - s.read))
@@ -120,8 +156,8 @@ act :: proc(w: ^World, who: int) {
 				send(w, who, n)
 				c.write_at = w.now + c.gap
 				for &k in c.wants {
-					if k.end == c.written { c.write_at = w.now + c.think }
-					if k.pause > 0 && k.pause == c.written { k.asked_at = w.now }
+					if k.to == c.written && k.to > 0 { c.write_at = w.now + c.think }
+					if k.pause > 0 && k.pause == c.said && c.written == len(c.wire) { k.asked_at = w.now }
 				}
 			}
 			if c.written == c.breaks_at {
@@ -135,14 +171,15 @@ act :: proc(w: ^World, who: int) {
 		}
 	}
 	if !c.ended {
-		if c.half && c.written == len(c.script) || c.answered == len(c.wants) && c.stays >= 0 && w.now >= c.done_at + c.stays { c.ended = true; send_end(w, who) }
+		all_said := c.said == len(c.script) && c.written == len(c.wire)
+		if (c.half || c.cut) && all_said || c.answered == len(c.wants) && c.stays >= 0 && w.now >= c.done_at + c.stays { c.ended = true; send_end(w, who) }
 	}
 
 	// When does it have to look again without being told?
 	next := max(i64)
-	quiet = c.ended || c.closing || c.saw_reset
+	quiet = c.ended || c.closing || c.goodbye || c.told || c.saw_reset
 	if s.delivered > c.eaten && !(c.stuck_at >= 0 && c.eaten >= c.stuck_at) { next = min(next, max(c.read_at, w.now + 1)) }
-	if !quiet && (c.written < len(c.wire) || may_say(c) > len(c.wire)) {
+	if !quiet && (c.written < len(c.wire) || may_say(c) > c.said) {
 		if c.write_at > w.now { next = min(next, c.write_at) } else if w.f.receive_buffer > c.written - s.read { next = min(next, w.now + 1) }
 	}
 	for k in c.wants { if k.asked_at > 0 && !k.go_on { next = min(next, max(k.asked_at + PATIENCE, w.now + 1)) } }
@@ -150,14 +187,15 @@ act :: proc(w: ^World, who: int) {
 	if next != max(i64) { look(w, who, next) }
 }
 
-// may_say is up to where in the script the client may speak now: so many requests ahead of the answers.
+// may_say is up to where in the script the client may speak now: so many requests ahead of the answers, and with TLS not before the handshake is
+// through. An attack comes instead of a request.
 may_say :: proc(c: ^Client) -> int {
-	said := len(c.wire)
-	if said == len(c.script) { return said }
+	if c.said == len(c.script) || c.tls != nil && (!c.shook || c.attacked) { return c.said }
 	k := 0
-	for c.wants[k].end <= said { k += 1 }
-	if k >= c.answered + c.ahead { return said }
+	for c.wants[k].end <= c.said { k += 1 }
+	if k >= c.answered + c.ahead { return c.said }
 	last := k if c.think > 0 else min(len(c.wants), c.answered + c.ahead) - 1
+	if c.attack >= .Flip && k < c.attack_want { last = min(last, c.attack_want - 1) }
 	for i in k ..= last { if x := c.wants[i]; x.pause > 0 && !x.go_on { return x.pause } }
 	return c.wants[last].end
 }
@@ -171,7 +209,7 @@ patience :: proc(w: ^World, who: int) {
 	for &k, i in c.wants {
 		if k.asked_at == 0 || k.go_on || w.now < k.asked_at + PATIENCE { continue }
 		k.go_on = true
-		if i != c.answered || c.stuck_at >= 0 || c.eaten < s.delivered || c.worst > w.f.tolerance || s.arrived < c.written || w.stalled || w.memory.refused > 0 || w.stopped_at > 0 || s.accepted == 0 || c.closing || c.saw_end || c.saw_reset { continue }
+		if i != c.answered || c.stuck_at >= 0 || c.eaten < s.delivered || c.worst > w.f.tolerance || s.arrived < c.written || w.stalled || w.memory.refused > 0 || w.stopped_at > 0 || s.accepted == 0 || c.closing || c.told || c.saw_end || c.saw_reset || c.attacked { continue }
 		// Its head was cut into pieces, and the last one came late. Or it could only come in when somebody else had left.
 		if w.now - max(s.accepted, s.arrived_at, s.last_ask, c.done_at) < w.f.tolerance + 4 * i64(w.f.net + w.f.net_more) + c.chews { continue }
 		if w.f.descriptors <= len(w.clients) || w.config.slots <= len(w.clients) { continue }
@@ -185,18 +223,31 @@ send :: proc(w: ^World, who, n: int) {
 	c.written += n
 	c.arrive_at = max(c.arrive_at, w.now + travel(w))
 	plan(w, c.arrive_at, .To_Server, c.sock, c.written)
-	if w.telling { tell(w, "client %d writes %q", who, string(c.wire[c.written - n:c.written])) }
+	if w.telling {
+		if c.tls == nil { tell(w, "client %d writes %q", who, string(c.wire[c.written - n:c.written])) } else { tell(w, "client %d writes %d bytes, until %d", who, n, c.written) }
+	}
 }
 
 send_end :: proc(w: ^World, who: int) {
 	c := &w.clients[who]
+	if c.tls != nil && !c.cut && !c.attacked && c.written == len(c.wire) && pick(&w.c, 3) != 1 {
+		// Most say goodbye. The others are only gone.
+		tls13.close(c.tls)
+		flush(c)
+		send(w, who, len(c.wire) - c.written)
+		if pick(&w.c, 4) == 1 { c.only_a_word = true; return }
+	}
 	c.arrive_at = max(c.arrive_at, w.now + travel(w))
 	plan(w, c.arrive_at, .End_To_Server, c.sock)
 	if w.telling { tell(w, "client %d says that nothing more comes", who) }
 }
 
-// slow says whether a request took so long to come that the server may give up.
-slow :: proc(w: ^World, k: ^Want) -> bool { return k.first > 0 && (k.last == 0 || k.last - k.first > w.config.request_us - w.f.tolerance) }
+// slow says whether a request took so long to come that the server may give up. Or the new keys before it did: as long as a record is not whole,
+// nobody can say what it is.
+slow :: proc(w: ^World, k: ^Want) -> bool {
+	too_long :: proc(w: ^World, first, last: i64) -> bool { return first > 0 && (last == 0 || last - first > w.config.request_us - w.f.tolerance) }
+	return too_long(w, k.first, k.last) || too_long(w, k.keys.first, k.keys.last)
+}
 
 hear :: proc(w: ^World, who: int, data: []u8) {
 	c := &w.clients[who]
@@ -241,10 +292,13 @@ hear :: proc(w: ^World, who: int, data: []u8) {
 		c.last = strings.contains(head, "connection: close")
 		k := &c.wants[c.answered]
 		c.status = status
+		if c.tls != nil && c.attack != .None && c.answered >= c.attack_want && status != 408 { fail(w, "client %d gets an answer after %v", who, c.attack); return }
+		// A request that took too long gets its answer before anybody could read what came with it.
+		if c.tls != nil && status != 408 { judge_the_keys(w, who, k); if w.failure != "" { return } }
 		if status == 500 && w.memory.refused > 0 && c.last { c.lost = true; c.closing = true; return }
 		// The answer to a question can get lost in two ways: the database is gone, or there is no memory for the letter with it.
 		no_answer := status == 503 && k.kind == .Ask && w.gone_asks[k.id] || status == 500 && (k.kind == .Ask || k.kind == .Wait) && w.papers.refused > 0
-		if status != k.status && !(status == 408 && slow(w, k)) && !no_answer { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
+		if status != k.status && !(status == 408 && (slow(w, k) || c.attacked)) && !no_answer { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
 		if status == k.status && size != k.n { fail(w, "client %d: answer %d has %d bytes and not %d", who, c.answered, size, k.n); return }
 		if (k.close || status >= 400 && status != 404 && !no_answer) && !c.last { fail(w, "client %d: answer %d does not say that it is the last one", who, c.answered); return }
 		if c.last && !k.close && (status < 400 || status == 404 || no_answer) && w.stopped_at == 0 { fail(w, "client %d: answer %d is the last one for no reason", who, c.answered); return }
@@ -270,6 +324,24 @@ judge_the_end :: proc(w: ^World, who: int) {
 	// The server had to stop, and nobody had any time left.
 	if out_of_time(w) { return }
 	unread := max(c.worst, w.now - c.moved_at if s.delivered < len(s.stream) else 0) > w.config.write_us - w.f.tolerance
+	if w.tls.sides[c.door] != nil && !unread {
+		if c.told { return }
+		// The handshake took too long.
+		up := s.accepted + w.config.shake_us - w.f.tolerance
+		over := w.now > up && (c.shaken_at == 0 || c.shaken_at > up || c.attack != .None && c.attack < .Flip)
+		// Or the server had to stop, and the client had not said anything until then.
+		unsaid := w.stopped_at > 0 && (s.first_at == 0 || s.first_at > w.stopped_at - w.f.tolerance)
+		if s.heard == 0 && (over || unsaid) { return }
+		// When something of the server was still on its way, there is no place for a goodbye. Otherwise nobody could say without one whether the server
+		// ends it or somebody on the way.
+		if over && c.tls != nil && !c.goodbye && (s.behind || c.greeted_by > up || !c.shook && (c.tls.partial || c.tls.state != .Answer)) { return }
+		// Whoever breaks the rules in time hears of it. For a hello and the like that is the time for the handshake.
+		in_time := s.accepted + w.config.shake_us if c.attack < .Flip else max(s.accepted, s.taken_at) + w.config.idle_us
+		if w.stopped_at > 0 && c.attack >= .Flip { in_time = min(in_time, w.stopped_at) }
+		if c.struck && TOLD[c.attack] != .Close_Notify && s.heard >= c.strikes && c.struck_at < in_time - w.f.tolerance && !c.closing { fail(w, "client %d has done %v, and nobody tells it what is wrong", who, c.attack); return }
+		if c.tls != nil && !c.goodbye { fail(w, "the connection of client %d ends without a goodbye", who); return }
+		if over || unsaid { return }
+	}
 	if c.answered == len(c.wants) || c.closing { return }
 	k := &c.wants[c.answered]
 	// It was idle for too long, and the next request had not come, or came at the last moment.
@@ -278,6 +350,8 @@ judge_the_end :: proc(w: ^World, who: int) {
 	// The server had to stop, and the next request came after that.
 	if w.stopped_at > 0 && (k.first == 0 || k.first > w.stopped_at - w.f.tolerance) { return }
 	if unread { return }
+	if c.attacked && (TOLD[c.attack] == .Close_Notify || !c.struck) { return }
+	if c.struck { fail(w, "client %d has done %v, and nobody tells it what is wrong", who, c.attack); return }
 	if slow(w, k) { fail(w, "client %d was too slow, and nobody tells it", who); return }
 	fail(w, "client %d gets %d of %d answers, and then the connection ends", who, c.answered, len(c.wants))
 }

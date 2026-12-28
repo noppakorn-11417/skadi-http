@@ -39,13 +39,20 @@ own_deadline :: proc(s: ^Server, c: ^Conn) -> (at: i64, why: Why) {
 		if planted(s, .Blamed_For_Our_Sleep) || planted(s, .Blamed_Without_A_Question) { break }
 		if .Untaken in c.flying || planted(s, .No_Limit_For_A_Slow_Reader) { return NEVER, .None }
 		at, why = c.checked + s.write_us / 4, .Check
+		// When the time of a handshake is up, and something of ours is still on its way, that is looked at soon.
+		if shaking(s, c) && !planted(s, .Handshake_Byte_By_Byte) { at = min(at, max(c.began + s.shake_us, c.checked + AGAIN)) }
 	}
-	// When places are scarce, one who waits for an answer is asked as well whether he is still there.
-	if why == .None && c.state == .Open && s.scarce && .Unread not_in c.flying && c.waiting && !planted(s, .The_Dead_Hold_Places) { at, why = max(c.armed, c.looked) + s.knock_us, .Question }
+	// For one who waits for an answer the kernel is asked as well, whether he is still there.
+	if why == .None && c.state == .Open && looks_around(s) && .Unread not_in c.flying && c.waiting { at, why = max(c.armed, c.looked) + s.knock_us, .Question }
 	// A cancel that has not helped is asked for once more.
 	if .Cancel not_in c.flying && c.state == .Open && c.paused && .Recv in c.flying && c.again < at { at, why = c.again, .Again }
 	return
 }
+
+// looks_around: nobody waits long for a client that is gone when places are scarce, or when the server ends. The kernel does not always say so by
+// itself.
+@(private)
+looks_around :: proc(s: ^Server) -> bool { return s.scarce && !planted(s, .The_Dead_Hold_Places) || s.stopping && !planted(s, .Stop_Waits_For_The_Dead) }
 
 // heard_first: nobody is blamed before the kernel was asked how much of what he has said is still unread.
 @(private)
@@ -58,7 +65,7 @@ heard_first :: proc(s: ^Server, c: ^Conn, at: i64, why: Why) -> (i64, Why) {
 		case c.unread > 0 && !planted(s, .Unread_Not_Waited_For): return NEVER, .None
 		}
 	}
-	if s.scarce && !planted(s, .The_Dead_Hold_Places) {
+	if looks_around(s) {
 		if knock := max(c.armed, c.looked) + s.knock_us; knock < at { at, why = knock, .Question }
 	}
 	return at, why
@@ -73,7 +80,9 @@ time_of :: proc(s: ^Server, c: ^Conn) -> (at: i64, why: Why) {
 		if .Send in c.flying { return c.moved + s.write_us, .Write }
 		if planted(s, .Second_Answer) && c.input.len == 0 && c.waiting { return c.quiet + s.request_us, .Request }
 		if c.waiting { return NEVER, .None }
-		if h1.begun(&c.reader) { return c.began + s.request_us, .Request }
+		// When the server ends, a handshake that has begun still goes on: most clients send their request together with the end of it.
+		if shaking(s, c) && !planted(s, .Handshake_Without_A_Limit) { return (max(c.began, s.stopped_at) if s.stopping && c.tls == nil else c.began + s.shake_us), .Idle }
+		if h1.begun(&c.reader) || c.tls != nil && c.tls.partial { return c.began + s.request_us, .Request }
 		// When the server ends, who has nothing to do goes at once. But what he may have sent is heard first.
 		return (max(c.quiet, s.stopped_at) if s.stopping && !planted(s, .Stop_Forgets_The_Idle) else c.quiet + s.idle_us), .Idle
 	case .Lingering:
