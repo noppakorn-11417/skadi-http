@@ -3,14 +3,16 @@ package skadi_blocks
 
 import "base:runtime"
 
+// A small answer, a connection with TLS or its handshake, a page, a record that is not whole and what is around it, and 64 KB of an answer in records.
 @(private, rodata)
-CLASSES := [3]int{512, 4 << 10, 32 << 10}
-KEPT    :: 256
+CLASSES := [7]int{512, 1536, 4 << 10, 9 << 10, 17 << 10, 34 << 10, 67 << 10}
+@(private, rodata)
+KEPT    := [7]int{256, 256, 256, 227, 120, 60, 31}        // of each class at most so many, and not more than 2 MB
 HEADER  :: 16        // which class a block has: `free` does not say the size
 
 Cache :: struct {
 	backing: runtime.Allocator,
-	free:    [3][dynamic]rawptr,
+	free:    [7][dynamic]rawptr,
 }
 
 make_cache :: proc(c: ^Cache, backing: runtime.Allocator) { c.backing = backing; for &f in c.free { f.allocator = backing } }
@@ -43,7 +45,7 @@ take :: proc(c: ^Cache, size: int, zero: bool) -> ([]byte, runtime.Allocator_Err
 give :: proc(c: ^Cache, old: rawptr) {
 	base := rawptr(uintptr(old) - HEADER)
 	k := (^int)(base)^
-	if k >= 0 && len(c.free[k]) < KEPT { append(&c.free[k], base) } else { runtime.mem_free(base, c.backing) }
+	if k >= 0 && len(c.free[k]) < KEPT[k] { append(&c.free[k], base) } else { runtime.mem_free(base, c.backing) }
 }
 
 @(private)

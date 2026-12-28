@@ -30,6 +30,12 @@ table:  [256]u8
 seed: u64
 fill :: proc(data: rawptr, b: []u8) { for &x in b { seed = seed * 6364136223846793005 + 1442695040888963407; x = u8(seed >> 33) } }
 
+// Three mistakes. They read in a way that the compiler has to do as it is written, or it takes them out from between the marks, or away altogether.
+read    :: intrinsics.volatile_load
+above   :: #force_no_inline proc(secret, other: ^u8) -> u8 { return read(other) * 3 if read(secret) > 127 else 0 }
+early   :: #force_no_inline proc(a, b: [^]u8) -> bool { for i in 0 ..< 16 { if read(&a[i]) != read(&b[i]) { return false } }; return true }
+divided :: #force_no_inline proc(secret, other: ^u8) -> u8 { return u8((u32(read(secret)) << 9 + 1664) / u32(read(other) | 1)) }      // as in KyberSlash
+
 // run does one of them. Only what is between the two marks counts.
 run :: #force_no_inline proc(name: string, secret: u64) {
 	out: [2000]u8
@@ -59,9 +65,9 @@ run :: #force_no_inline proc(name: string, secret: u64) {
 		assert(ok && n > 0 && m > 0)
 	}
 	switch name {
-	case "!branch":   mark(); if b[0] > 127 { out[0] = table[3] * 3 }; mark()
-	case "!early":    out = {}; copy(b[:16], out[16:32]); b[seed % 13 + 1] = 1; mark(); for x, i in b[:16] { if x != out[i] { break }; out[i + 16] = table[i] }; mark()
-	case "!division": mark(); out[0] = u8((u32(b[0]) << 9 + 1664) / u32(table[13] | 1)); mark()              // as in KyberSlash
+	case "!branch":   mark(); out[0] = above(&b[0], &table[3]); mark()
+	case "!early":    copy(out[:], b[:16]); out[secret % 13 + 1] ~= 1; mark(); same := early(raw_data(b[:]), raw_data(out[:])); mark(); assert(!same)
+	case "!division": mark(); out[0] = divided(&b[0], &table[13]); mark()
 	case "X25519":         agree(.X25519, theirs[0][:32], &out)
 	case "P-256":          agree(.P256, theirs[1][:65], &out)
 	case "X25519MLKEM768": agree(.X25519MLKEM768, theirs[2][:1216], &out)

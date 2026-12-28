@@ -34,6 +34,18 @@ records_are_those_of_core :: proc(t: ^testing.T) {
 			aead.seal(&o, b[:n], t1[:], nonce[:], more[:m], text[:n])
 			if !testing.expectf(t, t0 == t1 && slice.equal(a[:n], b[:n]) && a[n] == after, "AES-%d, %d bytes and %d more: core:crypto says something else", 8 * size, n, m) { return }
 			if !testing.expectf(t, gcm.open(&k, &nonce, more[:m], a[:n], &t0) && slice.equal(a[:n], text[:n]), "AES-%d, %d bytes and %d more do not come back", 8 * size, n, m) { return }
+			// The same when most of the text is still somewhere else. What is there stays, and nobody reads behind its end.
+			if n > 0 {
+				whole := n - 1
+				if turn > 700 { for whole > 0 && n - (whole - 1) & ~int(127) <= 128 && rand.int_max(8) > 0 { whole -= 1 } }
+				from, t2 := make([]u8, whole), [16]u8{}
+				defer delete(from)
+				copy(from, text[:whole])
+				for &x in a[:whole] { x = 0xaa }
+				copy(a[whole:n], text[whole:n])
+				gcm.seal(&k, &nonce, more[:m], a[:n], &t2, from)
+				if !testing.expectf(t, t2 == t1 && slice.equal(a[:n], b[:n]) && a[n] == after && slice.equal(from, text[:whole]), "AES-%d, %d bytes, %d of them from another place, and %d more: not the same", 8 * size, n, whole, m) { return }
+			}
 			// One wrong bit, in the text, in the tag or in what is said beside it.
 			copy(a, b[:n])
 			switch w := rand.int_max(3); {

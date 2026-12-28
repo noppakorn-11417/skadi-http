@@ -320,13 +320,23 @@ say :: proc(c: ^Conn, level: u8, a: Alert) {
 	if c.tx.secret != {} && !tls.planted(.Goodbye_In_Plain) { seal_record(c, 21, {level, u8(a)}) } else { buf.append(&c.out, {21, 3, 3, 0, 2, level, u8(a)}) }
 }
 
-// seal_record needs `room` before.
+// seal_record needs `room` before. The text is not copied first: it is sealed on its way into `out`.
 @(private)
 seal_record :: proc(c: ^Conn, kind: u8, text: []u8) {
-	start := int(c.out.len)
-	buf.append(&c.out, {23, 3, 3, 0, 0})
-	buf.append(&c.out, text)
-	seal_long(c, start, kind)
+	start := c.out.len
+	assert(len(text) <= MAX_TEXT && int(c.out.cap - start) >= len(text) + AROUND, "no room was made for a record")
+	c.out.len += u32(len(text) + AROUND)
+	seal_one(c, buf.bytes(c.out)[start:], kind, text)
+}
+
+// seal_one gets the whole record, with a text or with room for the one in `from`.
+@(private)
+seal_one :: proc(c: ^Conn, r: []u8, kind: u8, from: []u8 = nil, counted := true) {
+	n := len(r) - HEAD
+	r[0], r[1], r[2], r[3], r[4], r[len(r) - TAG - 1] = 23, 3, 3, u8(n >> 8), u8(n), kind
+	iv := nonce(&c.tx)
+	if counted { c.tx.seq += 1 }
+	crypt.seal(&c.tx.key, &iv, r[:HEAD], r[HEAD:len(r) - TAG], r[len(r) - TAG:], from)
 }
 
 // seal_long seals what stands in `out` behind the head of a record. When it is too long for one, it becomes several.
@@ -343,12 +353,7 @@ seal_long :: proc(c: ^Conn, start: int, kind: u8) {
 	}
 	for i in 0 ..< count {
 		size := min(MAX_TEXT, text - i * MAX_TEXT)
-		r := all[i * (MAX_TEXT + AROUND):][:size + AROUND]
-		n := size + 1 + TAG
-		r[0], r[1], r[2], r[3], r[4], r[HEAD + size] = 23, 3, 3, u8(n >> 8), u8(n), kind
-		iv := nonce(&c.tx)
-		if i == count - 1 || !tls.planted(.Same_Nonce) { c.tx.seq += 1 }
-		crypt.seal(&c.tx.key, &iv, r[:HEAD], r[HEAD:][:size + 1], r[HEAD + size + 1:])
+		seal_one(c, all[i * (MAX_TEXT + AROUND):][:size + AROUND], kind, nil, i == count - 1 || !tls.planted(.Same_Nonce))
 	}
 }
 

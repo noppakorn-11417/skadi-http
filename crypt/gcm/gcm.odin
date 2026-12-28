@@ -86,11 +86,13 @@ part :: #force_inline proc "contextless" (p: [^]u8, n: int) -> V {
 Way :: enum { Seal, Open }
 
 @(private, enable_target_feature = FEATURES)
-run :: #force_inline proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, text: []u8, $WAY: Way) -> V #no_bounds_check {
+run :: #force_inline proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, text, from: []u8, $WAY: Way) -> V #no_bounds_check {
 	base: [16]u8
 	(^[12]u8)(&base)^ = nonce^
 	iv := transmute(V)base
 	p, n := raw_data(text), len(text)
+	q, whole := p, n
+	if len(from) > 0 { q, whole = raw_data(from), len(from) }
 
 	// The additional data: 5 or 13 bytes in TLS, so nearly always one block.
 	x: W
@@ -104,13 +106,13 @@ run :: #force_inline proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, te
 
 	count := u32(2)
 	at := 0
-	for ; n - at >= 128; at += 128 {
+	for ; whole - at >= 128; at += 128 {
 		b: [8]V = ---
 		#unroll for i in 0 ..< 8 { b[i] = counter(iv, count + u32(i)) }
 		blocks(k, &b)
 		s: Sum
 		#unroll for i in 0 ..< 8 {
-			was := load(p[at + 16 * i:])
+			was := load(q[at + 16 * i:])
 			now := was ~ b[i]
 			store(p[at + 16 * i:], now)
 			y := number(now if WAY == .Seal else was)
@@ -121,9 +123,12 @@ run :: #force_inline proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, te
 		count += 8
 	}
 
-	// What is left, below eight blocks, together with the block that hides the tag. The length is one block more, and everything is reduced
+	if len(from) > 0 { copy(text[at:], from[at:]) }
+
+	// What is left, at most eight blocks, together with the block that hides the tag. The length is one block more, and everything is reduced
 	// once when it fits into eight.
 	rest := n - at
+	ensure_contextless(rest <= 128, "too much stands behind what is still somewhere else")
 	left := (rest + 15) / 16
 	b: [8]V = ---
 	#unroll for i in 0 ..< 7 { b[i] = counter(iv, count + u32(i)) }
@@ -166,14 +171,16 @@ run :: #force_inline proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, te
 	return bytes(reduce(s)) ~ mask
 }
 
-// seal works in place.
+// seal works in place. With `from` that is where the text still is, all of it but the end of at most 128 bytes, and it comes to `text` sealed.
 @(enable_target_feature = FEATURES)
-seal :: proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, text: []u8, tag: ^[16]u8) { tag^ = transmute([16]u8)run(k, nonce, more, text, .Seal) }
+seal :: proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, text: []u8, tag: ^[16]u8, from: []u8 = nil) {
+	tag^ = transmute([16]u8)run(k, nonce, more, text, from, .Seal)
+}
 
 // open works in place, and leaves nothing of the text when the tag is wrong.
 @(require_results, enable_target_feature = FEATURES)
 open :: proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, text: []u8, tag: ^[16]u8) -> bool {
-	is := transmute([16]u8)run(k, nonce, more, text, .Open)
+	is := transmute([16]u8)run(k, nonce, more, text, nil, .Open)
 	diff := transmute(W)(transmute(V)is ~ transmute(V)tag^)
 	if !watched.is_right(simd.extract(diff, 0) | simd.extract(diff, 1) == 0) { crypto.zero_explicit(raw_data(text), len(text)); return false }
 	return true

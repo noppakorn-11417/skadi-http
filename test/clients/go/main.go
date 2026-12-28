@@ -52,6 +52,7 @@ func main() {
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(pem)
 	groups := map[tls.CurveID]string{4588: "X25519 and ML-KEM together", tls.X25519: "X25519", tls.CurveP256: "P-256"}
+	if len(os.Args) > 3 && os.Args[3] == "no" { delete(groups, 4588) }                             // the server does not know it
 	for g, name := range groups {
 		c, err := tls.Dial("tcp", "localhost:"+port, &tls.Config{RootCAs: pool, CurvePreferences: []tls.CurveID{g}, NextProtos: []string{"http/1.1"}})
 		if err != nil && strings.Contains(err.Error(), "unsupported curve") { continue }       // this Go is too old for it

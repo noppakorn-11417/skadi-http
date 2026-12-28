@@ -101,14 +101,14 @@ sign :: proc(k: ^Signer, proof: []u8, r: kinds.Random, signature: []u8) -> (n: i
 	case .RSA_PSS:
 		n = rsa.private_key_size(&k.rsa)
 		defer watched.known(signature[:n])
-		return n, rsa.sign_pss(&k.rsa, .SHA256, 32, proof, signature[:n])
+		return n, watched.is_right(rsa.sign_pss(&k.rsa, .SHA256, 32, proof, signature[:n]), false)
 	case .ED25519:
 		ed25519.sign(&k.ed, proof, signature[:64])
 		watched.known(signature[:64])
 		return 64, true
 	case .ECDSA_P384:
 		size = 48
-		if !ecdsa.sign_raw(&k.ec, .SHA384, proof, raw[:]) { return }
+		if !watched.is_right(ecdsa.sign_raw(&k.ec, .SHA384, proof, raw[:]), false) { return }
 	case .ECDSA_P256:
 		key := k.ec._impl.(secec.Scalar_p256r1) or_return
 		hashed: [32]u8

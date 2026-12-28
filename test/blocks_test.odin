@@ -24,8 +24,8 @@ a_block_is_ones_own :: proc(t: ^testing.T) {
 		// Around the edges of the classes more often than anywhere else.
 		switch rand.int_max(4) {
 		case 0: return 1 + rand.int_max(600)
-		case 1: return 4096 - 8 + rand.int_max(16)
-		case 2: return 1 + rand.int_max(40_000)
+		case 1: return rand.choice([]int{512, 1536, 4 << 10, 9 << 10, 17 << 10, 34 << 10, 67 << 10}) - 8 + rand.int_max(16)
+		case 2: return 1 + rand.int_max(80_000)
 		}
 		return 1 + rand.int_max(5000)
 	}

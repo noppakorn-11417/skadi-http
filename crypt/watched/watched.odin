@@ -6,16 +6,17 @@ ON :: #config(SKADI_WATCHED, false)
 
 when ON {
 	secret: proc "contextless" (b: []u8, what: string)
-	public: proc "contextless" (b: []u8)
+	public: proc "contextless" (b: []u8, marked: bool)
 }
 
 // told says that this is a secret.
 told :: #force_inline proc "contextless" (b: []u8, what: string) { when ON { if secret != nil { secret(b, what) } } }
 
-// known says that everybody may know this, although it has come out of a secret.
-known :: #force_inline proc "contextless" (b: []u8) { when ON { if public != nil { public(b) } } }
+// known says that everybody may know this, although it has come out of a secret. When the core of Odin may have asked for it before, `marked` is false, and
+// nobody misses the mark.
+known :: #force_inline proc "contextless" (b: []u8, marked := true) { when ON { if public != nil { public(b, marked) } } }
 
 // is_right is the same for an answer: whether a tag was right, or whether random bytes are a key.
-is_right :: #force_inline proc "contextless" (ok: bool) -> bool {
-	when ON { ok := ok; known(([^]u8)(&ok)[:1]); return ok } else { return ok }
+is_right :: #force_inline proc "contextless" (ok: bool, marked := true) -> bool {
+	when ON { ok := ok; known(([^]u8)(&ok)[:1], marked); return ok } else { return ok }
 }

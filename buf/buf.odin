@@ -11,7 +11,7 @@ bytes :: #force_inline proc(b: Buf) -> []u8 { return b.data[:b.len] }
 reserve :: proc(b: ^Buf, n: int, memory: runtime.Allocator) -> runtime.Allocator_Error {
 	if n <= int(b.cap) { return nil }
 	if n > int(max(u32)) { return .Out_Of_Memory }       // the length has 32 bits, so an answer of 4 GB and more is refused
-	data := runtime.mem_alloc(n, 16, memory) or_return
+	data := runtime.mem_alloc_non_zeroed(n, 16, memory) or_return
 	if b.len > 0 { copy(data, b.data[:b.len]) }
 	if b.data != nil { runtime.mem_free_with_size(b.data, int(b.cap), memory) }
 	b.data, b.cap = raw_data(data), u32(n)

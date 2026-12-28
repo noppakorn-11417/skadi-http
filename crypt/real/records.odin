@@ -26,10 +26,12 @@ key_set :: proc(k: ^Key, suite: kinds.Suite, key: []u8) {
 	}
 }
 
-seal :: proc(k: ^Key, iv: ^[12]u8, more, text, tag: []u8) {
+// seal works in place. With `from` the beginning of the text is still there, and comes from there sealed.
+seal :: proc(k: ^Key, iv: ^[12]u8, more, text, tag: []u8, from: []u8 = nil) {
+	if k.how != .GCM { copy(text, from) }
 	switch k.how {
 	case .None:
-	case .GCM:     gcm.seal(&k.gcm, iv, more, text, (^[16]u8)(raw_data(tag)))
+	case .GCM:     gcm.seal(&k.gcm, iv, more, text, (^[16]u8)(raw_data(tag)), from)
 	case .ChaCha:  chacha20poly1305.seal(&k.chacha, text, tag, iv[:], more, text); burn_little()
 	case .AES_128: aead.seal(.AES_GCM_128, text, tag, k.plain[:16], iv[:], more, text)
 	case .AES_256: aead.seal(.AES_GCM_256, text, tag, k.plain[:], iv[:], more, text)

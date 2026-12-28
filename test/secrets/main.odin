@@ -47,7 +47,7 @@ fill :: proc(data: rawptr, b: []u8) { for &x in b { seed = seed * 63641362238467
 
 // Only the server is looked at. A client of Odin's core does the other half, and nobody asks how long it takes.
 ours :: proc(yes: bool) { when watched.ON { watched.secret, watched.public = mark if yes else nil, known if yes else nil } }
-known :: proc "contextless" (b: []u8) { if !marked(b) { lose("something that everybody may know") }; unmark(b) }
+known :: proc "contextless" (b: []u8, sure: bool) { if sure && !marked(b) { lose("something that everybody may know") }; unmark(b) }
 
 // move brings to the other side what one has to say. What is on the wire everybody can see.
 move :: proc(from, to: ^tls13.Conn, server: bool) {

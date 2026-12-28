@@ -40,3 +40,5 @@ jobs:
         run: |
           test/clients/run.sh && test/clients/run.sh openssl
           if [ "$RUNNER_OS" = Linux ]; then test/clients/run.sh ready && test/clients/run.sh openssl ready; fi
+      - name: What TLS costs on this machine, ours and OpenSSL
+        run: '"$ODIN" run test/cost -o:speed -microarch:native -out:"$RUNNER_TEMP/cost"'

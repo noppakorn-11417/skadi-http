@@ -86,7 +86,8 @@ stream :: proc "contextless" (k: ^Key, n: u64, text: []u8) {
 	for j in i ..< len(text) { text[j] ~= u8((s * B) >> uint(8 * (j - i))) }
 }
 
-seal :: proc(k: ^Key, iv: ^[12]u8, more, text, tag: []u8) {
+seal :: proc(k: ^Key, iv: ^[12]u8, more, text, tag: []u8, from: []u8 = nil) {
+	copy(text, from)
 	n := mix(word(iv[:], 0), word(iv[:], 8))
 	if watch.sealed != nil { watch.sealed(watch.data, k.k, n) }
 	stream(k, n, text)
