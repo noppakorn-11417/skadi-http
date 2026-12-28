@@ -15,7 +15,8 @@ ask() {
   echo "$(uname -sr), $1: $(cut -f1 "$out/$1" | sort -u | wc -l | tr -d ' ') questions, $(tail -1 "$out/$1.said")"
   return $good
 }
-ask ready & ready=$!
-bad=0; [ "$(uname)" != Linux ] || ask ring || bad=1
-wait $ready || bad=1
+# Each of them in a shell of its own, because `wait` waits for all that a shell has begun.
+ask ready & all=$!
+[ "$(uname)" != Linux ] || { ask ring & all="$all $!"; }
+bad=0; for one in $all; do wait "$one" || bad=1; done
 exit $bad

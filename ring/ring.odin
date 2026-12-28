@@ -7,6 +7,7 @@ import "base:intrinsics"
 import "core:fmt"
 import "core:sys/linux"
 import "core:sys/linux/uring"
+import "core:sys/posix"
 import io "../io"
 
 Buf     :: struct { addr: u64, len: u32, bid, tail: u16 }
@@ -202,4 +203,6 @@ is_ready :: proc(fd: i32, out: bool) -> bool {
 	return n > 0
 }
 
-clock :: proc() -> i64 { t, _ := linux.clock_gettime(.MONOTONIC); return i64(t.time_sec) * 1_000_000 + i64(t.time_nsec) / 1000 }
+// clock is in microseconds. It asks libc, which finds the time in a page that the kernel shares with everybody: 14 ns. A call to the kernel takes
+// ten times as long, and every round needs two.
+clock :: proc() -> i64 { t: posix.timespec; posix.clock_gettime(.MONOTONIC, &t); return i64(t.tv_sec) * 1_000_000 + i64(t.tv_nsec) / 1000 }

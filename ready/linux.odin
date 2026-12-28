@@ -4,6 +4,7 @@ package skadi_ready
 @(require) import "base:runtime"
 @(require) import "core:fmt"
 @(require) import "core:sys/linux"
+@(require) import "core:sys/posix"
 
 when !PRETENDED {
 
@@ -89,6 +90,6 @@ when !PRETENDED {
 
 	@(private) forget_poll :: proc(e: ^Engine) { linux.close(raw(e.poll)); if e.bell >= 0 { linux.close(raw(e.bell)) } }
 
-	clock :: proc() -> i64 { t, _ := linux.clock_gettime(.MONOTONIC); return i64(t.time_sec) * 1_000_000 + i64(t.time_nsec) / 1000 }
+	clock :: proc() -> i64 { t: posix.timespec; posix.clock_gettime(.MONOTONIC, &t); return i64(t.tv_sec) * 1_000_000 + i64(t.tv_nsec) / 1000 }      // as in ../ring
 
 }
