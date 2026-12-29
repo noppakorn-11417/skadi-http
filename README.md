@@ -33,7 +33,7 @@ main :: proc() {
 
 - **All of HTTP/1.1 that a server needs:** connections that stay open, several requests at once, bodies with a length and in chunks, `Expect: 100-continue`, `HEAD`. What two servers could read differently is refused.
 - **A thread for each processor,** and each new connection goes to the one that has the fewest.
-- **HTTPS with a TLS 1.3 of its own,** and a key exchange that a quantum computer does not break. It takes less than half of the time that OpenSSL takes. Whoever wants OpenSSL has it behind the same words. See [HTTPS](#https).
+- **HTTPS with a TLS 1.3 of its own,** and a key exchange that a quantum computer does not break. A new connection costs less than half of what it costs with OpenSSL. Whoever wants OpenSSL has it behind the same words. See [HTTPS](#https).
 - **Answers that come later.** A handler that has to wait takes a ticket, and any thread gives the answer.
 - **The loop is yours as well.** A handler that asks a database lets the loop of its thread call when the answer is there. Nobody blocks, and nothing goes from one thread to another.
 - **Limits for everything a client can do:** a slow request, a slow reader, a head or a body that is too long, a connection that says nothing. A client is only blamed for its own time: before it has to go, the kernel is asked whether something of it lies there unread.
@@ -169,7 +169,7 @@ A router, middleware, cookies, compression and files from a disk are not planned
 - **How long something takes says nothing about a secret.** [One program](test/secrets) marks every secret of a connection, and at each branch and each address somebody asks whether it depends on one. [Another one](test/steps) goes through the finished machine code, instruction by instruction, with seven secrets, and has to go the same way each time. Both find the mistakes that are put in.
 - **No secret stays behind.** [A third one](test/traces) looks on the stack for 17,730 words of secrets after they were used, and finds none. It also measures how deep the stack was used, and that as much is cleared.
 
-For this release the real thing answered 1.2 million requests of clients that cut, send several at once, stop halfway and disappear, on io_uring and epoll with one thread and with four, and every answer was right. [Http11Probe](https://www.http-probe.com), the judge of HttpArena, gives 170 of 170. AddressSanitizer and ThreadSanitizer had nothing to say.
+For this release the real thing answered 2.2 million requests of clients that cut, send several at once, stop halfway and disappear, with TLS and without, on io_uring and epoll with one thread and with four, and every answer was right. [Http11Probe](https://www.http-probe.com), the judge of HttpArena, gives 170 of 170. AddressSanitizer and ThreadSanitizer had nothing to say.
 
 **What that does not show:** a real network card, other kernels than Linux 6.12 and 7.0 and macOS 15 and 26, weeks without a pause, and people who want to break in. Nobody whose trade it is has looked at our TLS from outside. It is new. Tell us what you find.
 
@@ -178,6 +178,8 @@ For this release the real thing answered 1.2 million requests of clients that cu
 A small answer on an open connection takes 1.9 µs of a processor with io_uring and 2.0 with epoll, with everything that the kernel does for it (Apple M5, Linux 6.12 in a virtual machine, one thread, 64 clients). Most of that is the kernel's. A static file of 64 KB takes 6.0 µs: it goes out without a copy, and without a page fault.
 
 With HTTPS the small answer takes 0.1 µs more, and the 64 KB take 7 µs more, because every byte has to be sealed. A new connection takes 53 µs with everything around it, and 127 with OpenSSL.
+
+**On x86-64 a long answer goes both ways.** A new connection takes 0.4 of the time of OpenSSL on every machine that we have tried. But on one machine of GitHub ours needs 15 µs to seal 64 KB, and OpenSSL 7.6. On another one it was 4.8 µs for 16 KB, and 7.1 with OpenSSL.
 
 ## How it is made
 
