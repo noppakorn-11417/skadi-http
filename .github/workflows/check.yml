@@ -31,15 +31,18 @@ jobs:
         run: |
           curl -fsSL --retry 3 -o odin.tar.gz https://github.com/odin-lang/Odin/releases/download/dev-2026-12a/odin-${{ matrix.odin }}-dev-2026-12a-christmas.tar.gz
           echo "${{ matrix.sum }}  odin.tar.gz" | shasum -a 256 -c
-          mkdir "$RUNNER_TEMP/odin" && tar -xzf odin.tar.gz -C "$RUNNER_TEMP/odin" --strip-components 1
+          mkdir "$RUNNER_TEMP/odin"
+          tar -xzf odin.tar.gz -C "$RUNNER_TEMP/odin" --strip-components 1
           echo "ODIN=$RUNNER_TEMP/odin/odin" >>"$GITHUB_ENV"
       - run: uname -a && "$ODIN" version && ./check
       - name: Ask the kernel of this machine
         run: sim/ask.sh
       - name: Let every client of TLS on this machine talk to the server
         run: |
-          test/clients/run.sh && test/clients/run.sh openssl
-          if [ "$RUNNER_OS" = Linux ]; then test/clients/run.sh ready && test/clients/run.sh openssl ready; fi
+          # Each on its own: when something in front of an && fails, the step goes on with the next line, and is green in the end.
+          test/clients/run.sh
+          test/clients/run.sh openssl
+          if [ "$RUNNER_OS" = Linux ]; then test/clients/run.sh ready; test/clients/run.sh openssl ready; fi
       - name: What TLS costs on this machine, ours and OpenSSL
         run: |
           if [ "$RUNNER_OS" = Linux ]; then lscpu | grep "Model name"; else sysctl -n machdep.cpu.brand_string; fi

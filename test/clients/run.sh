@@ -34,9 +34,10 @@ with_openssl() {
   for O in ${OPENSSL:-/opt/homebrew/opt/openssl@3/bin/openssl /opt/homebrew/opt/openssl@4/bin/openssl openssl}; do
     command -v "$O" > "$work/which" && "$O" version | grep -q '^OpenSSL' || continue
     local v f; v="$("$O" version | cut -d' ' -f1,2)"; f="$work/said.openssl"
+    # `sort` puts "now" before "Reused" or behind it, as the language of the machine wants, so it gets none.
     ask() { local name=$1 want=$2; shift 2
       talk "$f" "" "$O" s_client -connect "localhost:$port" -CAfile "$work/both.pem" -verify_return_error "$@"
-      says "$v, $name" "$want" "$(grep -aE '^(New|Reused), |^now 7|alert|ALPN protocol|Peer signature type' "$f" | sed 's/.*\(alert number [0-9]*\).*/\1/; s/, Cipher is/,/' | sort -u | tr '\n' ' ')"; }
+      says "$v, $name" "$want" "$(grep -aE '^(New|Reused), |^now 7|alert|ALPN protocol|Peer signature type' "$f" | sed 's/.*\(alert number [0-9]*\).*/\1/; s/, Cipher is/,/' | LC_ALL=C sort -u | tr '\n' ' ')"; }
     ask "as it is" '^ALPN protocol: http/1.1 New, TLSv1.3, .*now 7' -alpn h2,http/1.1
     ask "AES-128"  'TLS_AES_128_GCM_SHA256 .*now 7' -ciphersuites TLS_AES_128_GCM_SHA256
     ask "AES-256"  'TLS_AES_256_GCM_SHA384 .*now 7' -ciphersuites TLS_AES_256_GCM_SHA384
@@ -60,14 +61,14 @@ with_openssl() {
 }
 
 with_gnutls() {
-  command -v gnutls-cli > "$work/g" || return
+  command -v gnutls-cli > "$work/g" || return 0
   local g; for g in X25519 SECP256R1; do
     says "GnuTLS, $g, with a ticket" 'resumed.*now 7' "$(printf "$R" | limit 8 gnutls-cli -p $port localhost --x509cafile "$work/both.pem" --priority "NORMAL:-GROUP-ALL:+GROUP-$g" --resume 2>&1 | grep -aE '^now 7|rror|This is a resumed' | tr '\n' ' ')"
   done
 }
 
 with_nss() {
-  local N=${NSS:-/opt/homebrew/opt/nss/bin}; [ -x "$N/tstclnt" ] || return
+  local N=${NSS:-/opt/homebrew/opt/nss/bin}; [ -x "$N/tstclnt" ] || return 0
   mkdir "$work/db"; "$N/certutil" -N -d "sql:$work/db" --empty-password
   local g name; for g in x25519 P256 x25519mlkem768; do for name in localhost c.test; do
     talk "$work/said.nss" "" "$N/tstclnt" -4 -h localhost -a $name -p $port -d "sql:$work/db" -V tls1.3:tls1.3 -o -I $g
@@ -78,18 +79,20 @@ with_nss() {
 # Go wants ML-KEM and nothing else in one of its questions, and an OpenSSL before 3.5 does not know that. The one behind the server is that of this program.
 behind=/opt/homebrew/opt/openssl@3/bin/openssl; [ -x $behind ] || behind=openssl
 no_mlkem=; [ "$side" = openssl ] && ! "$behind" list -kem-algorithms 2>/dev/null | grep -q X25519MLKEM768 && no_mlkem=no
-with_go()     { command -v go > "$work/a" && (cd go && GODEBUG=tlsmlkem=1 limit 100 go run . "$work" $port "$no_mlkem" 2>&1); }
-with_node()   { command -v node > "$work/b" && limit 30 node node.js "$work" $port 2>&1; }
-with_java()   { command -v java > "$work/c" && java -version 2> "$work/c" && limit 60 java Client.java "$work" $port 2>&1; }
-with_python() { command -v python3 > "$work/d" && limit 30 python3 client.py "$work" $port "$side" 2>&1; }
-with_odin()   { $ODIN build odin -o:speed -out:"$work/client" && limit 30 "$work/client" $port "$work/both.pem" localhost c.test 2>&1; }
+absent()      { ! command -v "$1" > "$work/where.$1"; }
+with_go()     { absent go || (cd go && GODEBUG=tlsmlkem=1 limit 100 go run . "$work" $port "$no_mlkem" 2>&1); }
+with_node()   { absent node || limit 30 node node.js "$work" $port 2>&1; }
+with_java()   { absent java || ! java -version 2> "$work/java" || limit 60 java Client.java "$work" $port 2>&1; }
+with_python() { absent python3 || limit 30 python3 client.py "$work" $port "$side" 2>&1; }
+with_odin()   { $ODIN build odin -o:speed -out:"$work/client" 2>&1 && limit 30 "$work/client" $port "$work/both.pem" localhost c.test 2>&1; }
 
-all="curl openssl gnutls nss node java python odin go"
-for x in $all; do "with_$x" > "$work/$x.txt" & done
+# Whoever is there has to finish. One that hangs, breaks off in the middle or does not compile does not say by itself that something is wrong.
+all="curl openssl gnutls nss node java python odin go"; missing=
+for x in $all; do { "with_$x" || echo "WRONG   $x broke off, and ended with $?"; } > "$work/$x.txt" & done
 for job in $(jobs -p); do [ "$job" = $server ] || wait "$job"; done
-for x in $all; do cat "$work/$x.txt"; done | tee "$work/all"
+for x in $all; do cat "$work/$x.txt"; [ -s "$work/$x.txt" ] || missing="$missing $x"; done > "$work/all"; cat "$work/all"
 kill $server; wait $server; ended=$?
-wrong=$(grep -avc '^ok ' "$work/all")
+right=$(grep -ac '^ok ' "$work/all"); wrong=$(grep -avc '^ok ' "$work/all")
 [ -s "$work/log" ] && cat "$work/log"
-echo "$(grep -ac '^ok ' "$work/all") are right and $wrong are wrong, with ${side:-our own TLS}, after $((SECONDS - start)) s. The server ended with $ended"
-[ "$wrong" = 0 ] && [ $ended = 0 ]
+echo "$right are right and $wrong are wrong, with ${side:-our own TLS}, after $((SECONDS - start)) s. The server ended with $ended${missing:+. Not on this machine:$missing}"
+[ "$right" -gt 0 ] && [ "$wrong" = 0 ] && [ $ended = 0 ]

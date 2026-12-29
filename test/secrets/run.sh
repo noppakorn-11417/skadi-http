@@ -23,7 +23,8 @@ make p384 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:name
 make ed25519 -newkey ed25519
 make rsa -newkey rsa:2048
 one() { "$work/secrets" "$1" "$work" $carry > "$work/$1.txt" 2>&1; echo "$?" > "$work/$1.code"; }
-names="!branch !table !early $([ "$carry" = carry ] && echo '!carry') $("$work/secrets")"; i=0
+what=$("$work/secrets"); [ -n "$what" ] || { echo "the program does not say what it can look at"; exit 1; }
+names="!branch !table !early $([ "$carry" = carry ] && echo '!carry') $what"; i=0
 for n in $names; do one "$n" & i=$((i + 1)); [ $((i % $(nproc))) = 0 ] && wait; done; wait
 # Of every place the first line that is not in the runtime of Odin.
 places() {

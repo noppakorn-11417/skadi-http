@@ -96,7 +96,7 @@ kind_of :: proc(s: string) -> string {
 
 // ---- Many at once ----
 
-Job :: struct { next: i64, last: i64, bug: Mistake, stop_at_first: bool, until: time.Tick, bad: i64, runs, events: i64, lock: sync.Mutex, found: [dynamic]Found }
+Job :: struct { next: i64, last: i64, bug: Mistake, stop_at_first: bool, until: time.Tick, bad: i64, runs, events: i64, lock: sync.Mutex, found: [dynamic]Found, spoilt: string }
 Found :: struct { seed: u64, what: string }
 
 work :: proc(job: ^Job) {
@@ -113,9 +113,14 @@ work :: proc(job: ^Job) {
 			runs += 1
 			events += i64(w.events)
 			if what != "" && !is_right(job.bug) {
-				// It only counts when the right server gets through the same world.
+				// It only counts when the right server gets through the same world. When it does not, that is worse than a mistake that nobody finds.
 				said := strings.clone(what, context.temp_allocator)
-				if right := from_seed(w, u64(seed), RIGHT); right != "" { fmt.eprintfln("seed %d goes wrong without the mistake as well: %s", seed, right); continue }
+				if right := from_seed(w, u64(seed), RIGHT); right != "" {
+					sync.guard(&job.lock)
+					if job.spoilt == "" { job.spoilt = fmt.aprintf("seed %d goes wrong without the mistake as well: %s", seed, right) }
+					sync.atomic_store(&job.next, job.last)
+					continue
+				}
 				what = said
 			}
 			if what != "" {
@@ -255,7 +260,8 @@ main :: proc() {
 		shown: map[string]bool
 		for f in job.found { k := strings.clone(kind_of(f.what)); if !shown[k] { shown[k] = true; fmt.printfln("seed %d: %s   (%d like it among the first %d)", f.seed, f.what, kinds[k], len(job.found)) } }
 		fmt.printfln("%d runs, %d go wrong. %.0f runs a second on %d threads, %.0f events in each", job.runs, job.bad, f64(job.runs) / time.duration_seconds(took), THREADS, f64(job.events) / f64(max(1, job.runs)))
-		if job.bad > 0 { os.exit(1) }
+		if job.spoilt != "" { fmt.println(job.spoilt) }
+		if job.bad > 0 || job.spoilt != "" { os.exit(1) }
 	case "tell":
 		w := world.make_world()
 		w.telling = true
@@ -286,6 +292,7 @@ main :: proc() {
 		for part in ([]struct { seconds, changes: int }{{min(2, limit), 1}, {limit, 2}}) {
 			job.until = time.tick_add(start, time.Duration(part.seconds) * time.Second)
 			many(&job, THREADS)
+			if job.spoilt != "" { fmt.printfln("%-30v %10s %9.1f   %s", bug.name, "", so_far(start), job.spoilt); os.exit(1) }
 			if len(job.found) > 0 {
 				first := job.found[0]
 				for f in job.found { if f.seed < first.seed { first = f } }

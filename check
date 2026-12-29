@@ -7,7 +7,8 @@ step() { # name: says OK and the last line, or FAILED and everything
   if "$1" > "$out/$1.all" 2>&1; then printf '%-12s OK      %3d s  %s\n' "$1" $((SECONDS - t)) "$(grep -v '^$' "$out/$1.all" | tail -1 | cut -c1-140)"
   else printf '%-12s FAILED  %3d s\n' "$1" $((SECONDS - t)); tail -40 "$out/$1.all"; touch "$out/bad"; fi > "$out/$1.said"
 }
-together() { local name; for name in "$@"; do step "$name" & done; wait; for name in "$@"; do cat "$out/$name.said"; done; }
+# Only what says that it is right is right. A step that somebody has killed says nothing.
+together() { local name; for name in "$@"; do step "$name" & done; wait; for name in "$@"; do cat "$out/$name.said"; grep -q "^$name  *OK " "$out/$name.said" || touch "$out/bad"; done; }
 
 compiles() {
   for p in . blocks buf head h1 io due core door ready engine loop crew tls tls13 openssl crypt crypt/[!c]* test/papers; do $ODIN check $p -no-entry-point -vet || return 1; done

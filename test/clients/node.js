@@ -9,9 +9,11 @@ const ask = servername => new Promise((ok, bad) => https.get({ host: '127.0.0.1'
   r.on('data', d => size += d.length);
   r.on('end', () => ok({ size, protocol: r.socket.getProtocol(), again: r.socket.isSessionReused(), trusted: r.socket.authorized }));
 }).on('error', bad));
+process.exitCode = 1;                   // Node ends without a word when nobody waits for anything any more, also in the middle
 (async () => {
   for (const name of ['localhost', 'c.test']) for (const again of [false, true]) {
     const r = await ask(name);
     says(name + (again ? ' with a ticket' : ''), r.size === 300000 && r.protocol === 'TLSv1.3' && r.again === again && r.trusted, JSON.stringify(r));
   }
+  process.exitCode = 0;
 })().catch(e => { says('nothing', false, e.message); });
