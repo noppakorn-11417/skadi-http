@@ -84,6 +84,8 @@ Server :: struct {
 	up:        sync.Wait_Group,      // until every thread has begun
 	go:        sync.One_Shot_Event,  // and then nobody comes in before all of them have
 	good:      bool,
+	stopping:  int,                  // so many are in `stop` now
+	gone:      bool,                 // every thread has ended, and nobody has to be told any more
 }
 
 @(private)
@@ -226,13 +228,20 @@ listen :: proc(d: Door, ring: bool) -> (socket: net.TCP_Socket, err: Error) {
 taken :: proc(err: net.Network_Error) -> bool { return err == net.Bind_Error.Address_In_Use || err == net.Listen_Error.Address_In_Use }
 
 // stop ends a server in order. It may be called from any thread, also from a handler and from a signal.
-stop :: proc "contextless" (s: ^Server) { crew.stop(&s.crew) }
+stop :: proc "contextless" (s: ^Server) {
+	// All threads can have ended before the last of them was told. As long as somebody is in here, `wait` takes nothing away.
+	sync.atomic_add(&s.stopping, 1)
+	if !sync.atomic_load(&s.gone) { crew.stop(&s.crew) }
+	sync.atomic_sub(&s.stopping, 1)
+}
 
 // wait comes back when the server has come to its end after a `stop`, and gives back what it had.
 wait :: proc(s: ^Server) {
 	context.allocator = s.allocator
 	for &t in s.threads { if t.handle != nil { thread.join(t.handle) } }
-	// A signal may still call `stop`, so first nobody finds them any more.
+	// A signal or another thread may still call `stop`, or be in the middle of it.
+	sync.atomic_store(&s.gone, true)
+	for sync.atomic_load(&s.stopping) > 0 { thread.yield() }
 	members := s.crew.members
 	s.crew.members = nil
 	for &t in s.threads {

@@ -16,8 +16,8 @@ compiles() {
   for p in examples/* test/judge test/clients/odin test/cost sim/litmus sim/cost; do $ODIN check $p -vet || return 1; done
   echo "for this system, for Linux and for macOS"
 }
-tests()      { $ODIN test $1 -vet $2 -define:ODIN_TEST_FANCY=false -out:"$out/$3" 2>&1 | tee "$out/$3.txt" | grep -v INFO; grep -q "All tests were successful" "$out/$3.txt"; }
-library()    { tests test "" tests; }
+tests()      { $ODIN test $1 -vet $2 -define:ODIN_TEST_FANCY=false -out:"$out/$3" 2>&1 | tee "$out/$3.txt" | grep -v INFO; grep -q "All tests were successful\|The test was successful" "$out/$3.txt"; }
+library()    { tests test "" tests && tests test "-define:SKADI_STOPS_SLOWLY=true -define:ODIN_TEST_NAMES=test.who_stops_it_rings_nobody_else" slow; }
 cryptography() { tests test/crypt -o:speed crypt; }
 tls()        { tests test/tls -o:speed tls; }
 rules()      { $ODIN build test/rules -vet -o:speed -define:SKADI_PRETENDED=true -out:"$out/rules" && "$out/rules"; }

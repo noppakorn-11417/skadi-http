@@ -8,6 +8,7 @@ package skadi_crew
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:time"
 import core "../core"
 import door "../door"
 import engine "../engine"
@@ -17,6 +18,10 @@ import io "../io"
 import loop "../loop"
 
 NEVER :: max(i64)
+
+// STOPS_SLOWLY is for a test: all threads have ended before whoever stops the server has told the last of them.
+STOPS_SLOWLY :: #config(SKADI_STOPS_SLOWLY, false)
+_ :: time
 
 Bug :: enum {
 	None,
@@ -136,6 +141,7 @@ stop :: proc "contextless" (c: ^Crew) {
 	intrinsics.atomic_store_explicit(&c.stopping, true, .Seq_Cst)
 	for &m in c.members {
 		if intrinsics.atomic_load_explicit(&m.is_up, .Seq_Cst) { loop.ring(&m.loop) }
+		when STOPS_SLOWLY { time.sleep(time.Millisecond) }
 		if planted(c, .Only_The_First_Is_Told) { break }
 	}
 }

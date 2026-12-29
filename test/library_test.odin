@@ -7,10 +7,12 @@ import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
 import skadi "../"
+_ :: posix // only the test with SKADI_STOPS_SLOWLY needs it
 
 PAGE := #load("library_test.odin")
 waiting: int       // so many have asked for /slow, whose answer takes a while
@@ -255,6 +257,34 @@ who_comes_goes_where_the_fewest_are :: proc(t: ^testing.T) {
 	testing.expectf(t, came == {5, 2}, "%v came to the two of them", came)
 	for x in c { net.close(x) }
 	finish(&s)
+}
+
+when #config(SKADI_STOPS_SLOWLY, false) {
+	// `stop` wakes one thread after the other, and all of them can have ended before it comes to the last. Then `wait` gives everything back, and
+	// the number of a bell is somebody else's: nothing may be written there.
+	@(test)
+	who_stops_it_rings_nobody_else :: proc(t: ^testing.T) {
+		context.allocator = runtime.heap_allocator()      // the one of the tests is for a single thread
+		// Each thread has something to do all the time. So it sees by itself that the server has to stop, and nobody has to wake it.
+		again :: proc() { skadi.after(skadi.here(), 100 * time.Microsecond, again) }
+		wrong := 0
+		for _ in 0 ..< 20 {
+			s: skadi.Server
+			if !testing.expect_value(t, skadi.start(&s, {address = "127.0.0.1", port = -1, threads = 4, handler = handler, begins = proc(l: ^skadi.Loop) { again() }}), skadi.Error.None) { return }
+			stops := thread.create_and_start_with_poly_data(&s, proc(s: ^skadi.Server) { skadi.stop(s) })
+			skadi.wait(&s)
+			pipes: [40][2]posix.FD
+			for &p in pipes { posix.pipe(&p) }
+			thread.join(stops)
+			thread.destroy(stops)
+			for p in pipes {
+				waits := posix.pollfd{fd = p[0], events = {.IN}}
+				if posix.poll(&waits, 1, 0) > 0 { wrong += 1 }
+				posix.close(p[0]); posix.close(p[1])
+			}
+		}
+		testing.expectf(t, wrong == 0, "%d times something was written to a pipe that has nothing to do with it", wrong)
+	}
 }
 
 // What RFC 3986 does not want in an address, and curl sends as it was typed.
