@@ -179,7 +179,7 @@ A small answer on an open connection takes 1.9 µs of a processor with io_uring 
 
 With HTTPS the small answer takes 0.1 µs more, and the 64 KB take 7 µs more, because every byte has to be sealed. A new connection takes 53 µs with everything around it, and 127 with OpenSSL.
 
-**On x86-64 a long answer goes both ways.** A new connection takes 0.4 of the time of OpenSSL on every machine that we have tried. But on one machine of GitHub ours needs 15 µs to seal 64 KB, and OpenSSL 7.6. On another one it was 4.8 µs for 16 KB, and 7.1 with OpenSSL. On an AMD EPYC 9V74, 64 KB take 13 µs, and 11 with OpenSSL.
+**On x86-64 a long answer goes both ways.** A new connection takes a third to a half of the time of OpenSSL on every machine that we have tried, when the certificate is not one with RSA. But sealing 64 KB takes 17 µs on an AMD EPYC 7763, and 23 with OpenSSL. On an EPYC 9V74 it is 13 and 11, and on a machine of GitHub whose processor we do not know it was 15 and 7.6.
 
 ## How it is made
 
