@@ -51,7 +51,7 @@ $ odin run examples/hello -o:speed
 $ curl "localhost:8080/?name=Fenris"
 ```
 
-To use it, put the folder next to your program or into a collection, and import it.
+To use it, put the folder next to your program or into a collection, and import it. Each [release](https://github.com/noppakorn-11417/skadi-http/releases) says what is new in it. Names may still change before 1.0.
 
 ## What a handler can do
 
@@ -151,7 +151,7 @@ $ openssl req -x509 -nodes -days 30 -newkey ec -pkeyopt ec_paramgen_curve:P-256 
 - Bodies that a handler reads while they come. A body is whole when the handler sees it, and at most 1 MB unless you say otherwise.
 - Windows.
 
-HTTP/2 and WebSockets work as trials and come next, one after the other.
+A handler that hears of a request before its body is there comes next, and then bodies in pieces. HTTP/2 and WebSockets work as trials and come after that.
 
 A router, middleware, cookies, compression and files from a disk are not planned. They belong to a framework, and this is what one can stand on.
 
