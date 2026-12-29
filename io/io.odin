@@ -20,6 +20,7 @@ Kind :: enum u8 {
 	Wait,       // for a descriptor that is not a client's: something can be read, or with `out` written. The one who has asked does the
 	            // reading. With `stays` it may be said each time that it is so, until a completion comes without More
 	Unwait,     // ends the wait `target`. The completion of that one says so
+	Leave,      // the descriptor belongs to somebody else from now on. Nothing is asked for it any more by then, and nothing is said of it here after that
 }
 
 // User comes back with every completion. The generation says which connection the slot had when the request was made.

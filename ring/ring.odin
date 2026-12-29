@@ -136,6 +136,7 @@ ask :: proc(r: ^Ring, op: io.Op) {
 		append(&r.extra, io.Completion{user = op.user, res = -i32(e)})
 		return
 	}
+	if op.kind == .Leave { append(&r.extra, io.Completion{user = op.user}); return }       // the kernel knows nothing of it that is not asked for
 	// As long as something lies there unread, the kernel says how much that is, and not that nobody is behind it any more.
 	if op.kind == .Unread && is_gone(op.fd) { append(&r.extra, io.Completion{user = op.user, res = io.RESET}); return }
 	s := entry(r)
@@ -152,7 +153,7 @@ ask :: proc(r: ^Ring, op: io.Op) {
 		if op.target == {} { s.op_flags = CANCEL_ALL | CANCEL_FD } else { s.fd, s.addr = -1, transmute(u64)op.target }
 	case .Wait:     s.opcode, s.op_flags = OP_POLL, POLL_OUT if op.out else POLL_IN      // once, also for one that stays: then it is asked again
 	case .Unwait:   s.opcode, s.fd, s.addr, s.flags = OP_UNPOLL, -1, transmute(u64)op.target, QUIET
-	case .None, .Give, .Stray, .Shutdown, .Bell:
+	case .None, .Give, .Stray, .Shutdown, .Leave, .Bell:
 	}
 }
 

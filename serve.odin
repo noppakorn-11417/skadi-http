@@ -31,6 +31,12 @@ Config :: struct {
 	handshake:   time.Duration,     // so long it may take until TLS is through, from the moment when somebody comes: 10 seconds
 	stop:        time.Duration,     // after `stop` whoever still waits for an answer has so much time: 10 seconds
 	engine:      Engine,
+	// Some requests are for somebody else in this program, such as one that asks for a WebSocket. `takes` hears of each request when its head is there, and
+	// before anybody reads a body. When it says no, `leaves` gets the whole connection, on the same thread: the socket, and all that was read and not
+	// answered, beginning with this request. The two texts belong together, and are gone when it comes back. With io_uring the socket is one that waits.
+	// This is not for a door with TLS: there the answer is 501.
+	takes:       proc(q: ^Request) -> bool,
+	leaves:      proc(l: ^Loop, socket: net.TCP_Socket, door: int, head, rest: []u8),
 	// What the program does on each of the threads. A database that this thread talks to is opened in `begins` and closed in `ends`, and its
 	// answers come through the loop: see rounds.odin.
 	begins:      proc(l: ^Loop),    // before anybody comes in
@@ -104,7 +110,7 @@ serve :: proc(config: Config) -> Error {
 start :: proc(s: ^Server, config: Config) -> Error {
 	s^ = {config = config, allocator = context.allocator}
 	c := &s.config
-	if c.handler == nil { return .No_Handler }
+	if c.handler == nil || (c.takes != nil) != (c.leaves != nil) { return .No_Handler }
 	usual :: proc(x: ^$T, other: T) { if x^ <= 0 { x^ = other } }
 	usual(&c.threads, max(os.get_processor_core_count(), 1))
 	usual(&c.connections, 4096 * c.threads)
@@ -147,7 +153,7 @@ start :: proc(s: ^Server, config: Config) -> Error {
 	s.names = head.names_make()
 	s.crew = {
 		core = {
-			handler = c.handler, slots = max((c.connections + c.threads - 1) / c.threads, 1),
+			handler = c.handler, takes = c.takes, leaves = give_away if c.leaves != nil else nil, slots = max((c.connections + c.threads - 1) / c.threads, 1),
 			buffers = 8 if dense else 1024, buffer_size = 32 << 10 if dense else 4096,
 			sides = sides, head_max = c.head_max, body_max = c.body_max, memo = 32, extra_max = 16 << 10, in_max = 64 << 10, out_max = 64 << 10,
 			idle_us = us(c.idle), request_us = us(c.request), write_us = us(c.write), shake_us = us(c.handshake), linger_us = 1_000_000, knock_us = 100_000, stop_us = us(c.stop),
@@ -173,6 +179,14 @@ start :: proc(s: ^Server, config: Config) -> Error {
 	sync.one_shot_event_signal(&s.go)
 	if !s.good { wait(s); return .No_Memory }
 	return nil
+}
+
+// give_away is on the thread of a server, in the middle of a round.
+@(private)
+give_away :: proc(fd: i32, door: int, head, rest: []u8) {
+	m := (^crew.Member)(uintptr(loop.here()) - offset_of(crew.Member, loop))
+	s := (^Server)(uintptr(m.crew) - offset_of(Server, crew))
+	s.config.leaves(&m.loop, net.TCP_Socket(fd), door, head, rest)
 }
 
 // listen opens a door.

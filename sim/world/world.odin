@@ -179,7 +179,7 @@ make_world :: proc() -> ^World {
 	// These are looked at while the next one comes, so they may not move.
 	reserve(&w.lines, 256); reserve(&w.promises, 1024); reserve(&w.tickets, 256)
 	engine.kernel = {engine_start, engine_destroy, engine_ask, engine_take, engine_ring, engine_is_ready, proc() -> i64 { return here.now }}
-	ready.kernel = {ready_watch, ready_watch_writes, ready_listen, ready_forget, engine_is_ready, ready_wait, ready_accept, ready_recv, ready_unread, ready_untaken, ready_send, ready_shutdown, ready_close, proc() -> i64 { return here.now }}
+	ready.kernel = {ready_watch, ready_watch_writes, ready_unwatch, ready_listen, ready_forget, engine_is_ready, ready_wait, ready_accept, ready_recv, ready_unread, ready_untaken, ready_send, ready_shutdown, ready_close, proc() -> i64 { return here.now }}
 	return w
 }
 
@@ -272,7 +272,7 @@ run :: proc(w: ^World, bug: Mistake, scene: proc(w: ^World)) -> string {
 live :: proc(w: ^World, bug: Mistake) {
 	w.f.threads, w.f.doors = max(w.f.threads, 1), max(w.f.doors, 1)
 	if w.tls.on { w.config.sides = w.tls.sides[:w.f.doors] }
-	w.config.bug, w.config.h1_bug, w.config.handler, w.bug = bug.core, bug.h1, app, bug
+	w.config.bug, w.config.h1_bug, w.config.handler, w.config.takes, w.config.leaves, w.bug = bug.core, bug.h1, app, takes, somebody_else, bug
 	refuse := w.f.refuse
 	w.deeds = w.f.busybody
 	if w.f.stop_at > 0 { plan(w, w.f.stop_at, .Stop, 0) }
@@ -394,6 +394,7 @@ happen :: proc(w: ^World, e: Event) {
 		s := &w.socks[e.who]
 		c := &w.clients[s.client]
 		if s.gone { if !c.saw_reset && !s.reset { throw_away(w, int(e.who)) }; return }
+		if s.elsewhere { s.arrived, s.read = max(s.arrived, int(e.n)), max(s.arrived, int(e.n)); look(w, s.client); return }
 		if s.stopped && int(e.n) > s.arrived {
 			// Nobody receives any more. Linux resets whoever still sends, and macOS throws it away.
 			if w.f.mac { s.arrived = max(s.arrived, int(e.n)); s.read = s.arrived } else if !s.reset {
@@ -420,12 +421,14 @@ happen :: proc(w: ^World, e: Event) {
 		poke(w, int(e.who), .Recv)
 	case .End_To_Server:
 		w.socks[e.who].ended, w.socks[e.who].ended_at = true, w.now
+		if w.socks[e.who].elsewhere { he_goes(w, int(e.who)); return }
 		poke(w, int(e.who), .Recv)
 	case .Reset_To_Server:
 		s := &w.socks[e.who]
 		s.reset, s.reset_at = true, w.now
 		s.deaf = chance(&w.c, w.f.deaf)
 		resize(&s.stream, s.delivered)
+		if s.elsewhere { he_goes(w, int(e.who)); return }
 		if !s.deaf { poke(w, int(e.who), .Recv) }
 		poke(w, int(e.who), .Send)
 	case .To_Client:
@@ -459,6 +462,7 @@ happen :: proc(w: ^World, e: Event) {
 		look(w, int(e.who))
 	case .Client: if w.clients[e.who].at == e.at { act(w, int(e.who)) }
 	case .Answer: answer_it(w, int(e.who))
+	case .Elsewhere: he_goes(w, int(e.who))
 	case .Line: line_goes_on(w, int(e.who), int(e.n))
 	case .Tell: tell_somebody(w, int(e.who))
 	case .Renew: renew(w, int(e.who), int(e.n))
@@ -608,11 +612,11 @@ judge_the_round :: proc(w: ^World) {
 				s.side, s.slot, s.accepted = t.number, slot, w.now
 			}
 		}
-		if c.state != .Free && c.state != .Open && int(c.input.len) + int(c.next.len) > 0 { fail(w, "a connection that has come to its end holds %d bytes", int(c.input.len) + int(c.next.len)); return }
+		if c.state != .Free && c.state != .Open && c.state != .Leaving && int(c.input.len) + int(c.next.len) > 0 { fail(w, "a connection that has come to its end holds %d bytes", int(c.input.len) + int(c.next.len)); return }
 		if c.tls != nil { judge_a_session(w, &c) }
 		// Whoever waits for its client holds no memory, but for a request or a record that is not whole.
 		left := int(c.out.len - c.sent) + int(c.next.len) + int(c.input.len) + c.big.left + (int(c.tls.out.len) if c.tls != nil else 0)
-		if c.state == .Open && !c.dead && !c.waiting && .Send not_in c.flying && left == 0 {
+		if c.state == .Open && !c.dead && !c.waiting && !c.going && .Send not_in c.flying && left == 0 {
 			if n := c.out.cap + c.next.cap + c.input.cap + (c.tls.out.cap if c.tls != nil else 0); n > 0 { fail(w, "a connection that has nothing to do holds %d bytes", n) }
 		}
 		if w.failure != "" { return }

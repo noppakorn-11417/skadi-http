@@ -16,6 +16,7 @@ import h1 "../../h1"
 //	GET  /ask/<us>/<id>      the database of this thread knows the answer, and takes so long: ask <id>
 //	GET  /big/<size>/<id>    a body of this size, made while it is sent. With an even id it lies in memory and stays there
 //	POST /echo               the body, as it came
+//	     /elsewhere/<id>     not for this server: whoever gets the connection answers elsewhere <id>, whatever the body is
 
 Asked  :: struct { ticket: core.Ticket, id: u32, wait: i64 }
 Letter :: struct { ticket: core.Ticket, id: u32, at: i64, given: bool }
@@ -59,6 +60,57 @@ app :: proc(q: ^core.Request, r: ^core.Response) {
 		}
 	case: r.status = 404
 	}
+}
+
+// takes hears of each request when its head is there.
+takes :: proc(q: ^core.Request) -> bool { return !strings.has_prefix(h1.path(q), "/elsewhere/") }
+
+// PATIENT is how long somebody else keeps a connection for a client that does not go.
+@(private)
+PATIENT :: 5000
+
+// somebody_else goes on with a connection that the server has given away. He has to get everything from the beginning of his request on, and nothing
+// of the server may be left at this descriptor. He gives this one answer, says that it is the last one, and listens until the client goes.
+somebody_else :: proc(fd: i32, door: int, head, rest: []u8) {
+	w := here
+	context = w.normal
+	if w.failure != "" { return }
+	if fd < 0 || w.fds[fd] == NOBODY || w.fds[fd] >= LINES { fail(w, "descriptor %d is given away, and is no client's", fd); return }
+	sock := w.fds[fd]
+	s := &w.socks[sock]
+	c := &w.clients[s.client]
+	if w.telling { tell(w, "server  gives client %d away, with %d and %d bytes", s.client, len(head), len(rest)) }
+	for f in w.flights { if f.used && (f.sock == sock || !f.began && has_descriptor(f.op) && f.op.fd == fd) { fail(w, "client %d is given away, and the kernel still has %v for it", s.client, f.op.kind); return } }
+	if w.f.by_ready {
+		if f := w.engine.fds[fd]; f.reads || f.sends || f.watched || f.readable || f.hup { fail(w, "client %d is given away, and the server still thinks of its descriptor", s.client); return }
+		if w.watches[fd].on { fail(w, "client %d is given away, and the kernel still tells the server of it", s.client); return }
+	}
+	mine: ^Want
+	for &k in c.wants { if k.kind == .Elsewhere || k.kind == .Elsewhere_With_A_Body { mine = &k; break } }
+	if mine == nil || c.tls != nil || door != c.door { fail(w, "client %d is given away at door %d, and nobody has asked for that", s.client, door); return }
+	sent := c.wire[mine.begin:s.read]
+	if len(head) + len(rest) != len(sent) || string(sent[:len(head)]) != string(head) || string(sent[len(head):]) != string(rest) {
+		fail(w, "client %d is given away with %q and %q, and has said %q", s.client, string(head), string(rest), string(sent))
+		return
+	}
+	s.elsewhere = true
+	plan(w, w.now + PATIENT, .Elsewhere, sock)
+	if s.reset || s.shut { return }
+	text: [32]u8
+	body := fmt.bprintf(text[:], "elsewhere %d", mine.id)
+	if s.delivered == len(s.stream) { c.moved_at = w.now }
+	append(&s.stream, fmt.tprintf("HTTP/1.1 200 OK\r\ncontent-length: %d\r\nconnection: close\r\n\r\n%s", len(body), body))
+	s.shut = true
+	deliver(w, sock)
+}
+
+// he_goes: somebody else closes the connection. The server does not hear of it, so a door that waits for a descriptor finds out when its pause is over.
+he_goes :: proc(w: ^World, sock: int) {
+	s := &w.socks[sock]
+	if s.gone { return }
+	if free_fd(w) < 0 { w.room_at = w.now + 50_000 + w.f.tolerance }
+	w.fds[s.fd] = NOBODY
+	let_go(w, sock)
 }
 
 // What the bodies that stay are made of: the first bytes of the answer of each even id.

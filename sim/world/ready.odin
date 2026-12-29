@@ -146,6 +146,15 @@ ready_watch_writes :: proc(fd: i32, watched: bool) {
 	has_news(w, int(fd)); has_news(w, int(fd), true)
 }
 
+ready_unwatch :: proc(fd: i32, writes: bool) {
+	w := here
+	pass(w)
+	if w.failure != "" { return }
+	x := &w.watches[fd]
+	if !x.on || x.writes != writes { fail(w, "the kernel is to forget descriptor %d, and knows something else of it", fd); return }
+	x^ = {}
+}
+
 ready_listen :: proc(fd: i32, has, want: [2]ready.Mode, known: bool) -> int {
 	w := here
 	pass(w)

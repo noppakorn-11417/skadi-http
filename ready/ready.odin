@@ -35,6 +35,7 @@ Bug :: enum {
 	New_One_Not_Known,                // a descriptor is closed, and the kernel is asked to change what it knows of the next one with this number
 	Taken_Back_And_Still_Told,        // nobody waits any more, and the kernel goes on to say so
 	Refused_And_Still_Told,           // the kernel has taken the one who writes and refused the one who reads, and goes on to say so to nobody
+	Left_And_Still_Told,              // somebody else has the descriptor, and the kernel goes on to tell us of it
 }
 
 Fd :: struct {
@@ -136,6 +137,13 @@ ask :: proc(e: ^Engine, op: io.Op) {
 		// When it stands in the list it stays there. The next one with this number may come before anybody goes through it.
 		if !planted(e, .Old_One_Under_The_New_Number) { f^ = {queued = f.queued} }
 		post(e, op.user, sys_close(op.fd))
+	case .Leave:
+		f := of(e, op.fd)
+		if !planted(e, .Left_And_Still_Told) {
+			if f.watched { sys_unwatch(e.poll, op.fd, f.writes) }
+			f^ = {queued = f.queued}
+		}
+		post(e, op.user, 0)
 	case .Cancel:
 		// Its own answer comes first, as with io_uring.
 		at := len(e.done)

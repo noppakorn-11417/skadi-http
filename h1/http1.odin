@@ -23,6 +23,7 @@ Event :: enum u8 {
 	Request,     // one is there. It is good until `done`
 	Continue,    // its body is missing, and the client waits for a word before it sends that
 	Failed,      // it cannot be answered. Where the next one would begin, nobody knows
+	Away,        // its head is there, and `takes` has said no. The head is where it was, in `data` or in the part, and nothing behind it was looked at
 }
 
 // Bug is a mistake that the simulation in ../sim puts in, and has to find. See PLANTED in ../core.
@@ -54,6 +55,7 @@ Common :: struct {
 	fields:    head.Fields,
 	tail:      [dynamic]u8,
 	secret:    u64,        // the names in a head that are nobody else's business
+	takes:     proc(q: ^Request) -> bool,   // whether a request is for this server, as soon as its head is there. nil: each of them is
 	last_id:   u32,
 }
 
@@ -140,7 +142,13 @@ step :: proc(c: ^Common, r: ^Reader, q: ^Request, data: []u8, memory: runtime.Al
 		q.text = raw_data(p.text)
 	}
 
-	// The head is there. What about the body?
+	// The head is there. When somebody else is to answer, the limit for a body is his business too.
+	if c.takes != nil {
+		if !c.takes(q) { return used if p != nil else 0, .Away }
+		if q.body_len > c.body_max { return fail(q, data, 413) }
+	}
+
+	// What about the body?
 	rest := data[used:]
 	switch {
 	case q.chunked:
@@ -288,7 +296,7 @@ read :: proc(c: ^Common, r: ^Reader, q: ^Request, data: []u8) -> (size: int) {
 		// An empty line, and still it is no head: then nothing that comes can make it one.
 		if q.status == 0 && ending(data[:n], 0) > 0 { q.status = 400 }
 		return
-	case q.body_len > c.body_max: q.status = 413; return 0
+	case q.body_len > c.body_max && c.takes == nil: q.status = 413; return 0
 	}
 	q.status = target(q, p)
 	if q.status == 0 && q.known & (1 << head.EXPECT) != 0 && q.minor == 1 && !head.is(head.value(&q.h, raw_data(data), head.EXPECT), "100-continue") { q.status = 417 }

@@ -10,7 +10,7 @@ import "core:fmt"
 import core "../../core"
 import io "../../io"
 
-Event_Kind :: enum u8 { Run, Wake, Connect, To_Server, End_To_Server, Reset_To_Server, To_Client, Reset_To_Client, Client, Answer, Line, Tell, Stop, Renew }
+Event_Kind :: enum u8 { Run, Wake, Connect, To_Server, End_To_Server, Reset_To_Server, To_Client, Reset_To_Client, Client, Answer, Line, Tell, Stop, Renew, Elsewhere }
 Event :: struct { at: i64, order: u32, kind: Event_Kind, who: i32, n: i32 }
 
 FDS      :: 64
@@ -66,6 +66,7 @@ Socket :: struct {
 	reads:     int,      // so many reads since the thread has asked for news
 	gone:      bool,     // nobody has it any more
 	refused:   bool,
+	elsewhere: bool,     // the server has given it to somebody else
 	known:     int,      // so much of it the server knows by now
 	knows_at:  i64,      // and since then what its client has done
 	said_all:  bool,     // the server has said goodbye, or ends the connection
@@ -332,6 +333,7 @@ let_go :: proc(w: ^World, sock: int) {
 	if s.refs > 0 || s.gone { return }
 	// Nobody has it any more. With unread data the client gets a reset, and loses what is still on the way.
 	s.gone, s.gone_at = true, w.now
+	if s.elsewhere { if s.reset { return }; if s.arrived > s.read { throw_away(w, sock) } else { s.shut = true; deliver(w, sock) }; return }
 	// Nobody waits for a client when the kernel has said that it is gone.
 	if s.told_at > 0 && !w.stalled { if late := w.now - s.told_at; late > w.f.tolerance { fail(w, "client %d is gone and the server knows it, and keeps its connection for %d us", s.client, late) } }
 	if s.reset {
@@ -432,6 +434,9 @@ run_flight :: proc(w: ^World, i: int) {
 	}
 	switch op.kind {
 	case .None, .Give, .Stray, .Bell:
+	case .Leave:
+		post(w, op.user, 0)
+		retire(w, f)
 	case .Wait:
 		// It says one thing, and then it is over. Whoever wants to hear more asks again.
 		in_, out, hup := state(w, f.sock)

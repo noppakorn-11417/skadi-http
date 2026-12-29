@@ -9,7 +9,7 @@ import io "../../io"
 // Each is told four times: with the pretended io_uring and with the pretended epoll, and each of them once with a kernel that says
 // everything at once, and once with one that does or says a single thing for each call. That one also puts what comes into the same buffer,
 // one behind the other.
-TALES   :: 67
+TALES   :: 74
 STORIES :: 4 * TALES
 
 small_story :: proc(w: ^World, number: int) {
@@ -284,6 +284,28 @@ small_story :: proc(w: ^World, number: int) {
 		k.stuck_at, k.window = 450, 40
 		w.f.send_buffer, w.f.receive_buffer = 64, 64
 		speak_tls(w)
+	// With somebody else
+	case 67: // the second request is for him, and more has come behind it
+		say(w, 0, {now, .Elsewhere, now}).ahead = 3
+	case 68: // his has a body that is too long for the server, and all of it comes in pieces
+		k := say(w, 0, {.Elsewhere_With_A_Body})
+		k.pace, k.gap = 25, 40
+	case 69: // the next client gets the number of the descriptor that he has closed
+		say(w, 0, {.Elsewhere}); say(w, 1500, {now, big})
+		w.config.slots, w.f.descriptors = 1, 1
+	case 70: // a long answer is still on its way to a client that reads slowly, and then one that comes later
+		k := say(w, 0, {big, wait, .Elsewhere})
+		k.ahead, k.eats, k.chews, k.window = 3, 20, 200, 32
+		w.f.send_buffer = 64
+	case 71: // the client has said everything
+		say(w, 0, {now, .Elsewhere}).half = true
+	case 72: // it is gone right behind its request, and the server has to stop
+		say(w, 0, {.Elsewhere}).breaks_at = 40
+		say(w, 100, {.Elsewhere})
+		w.f.stop_at = 1250
+	case 73: // nobody else has the keys
+		say(w, 0, {now, .Elsewhere})
+		speak_tls(w)
 	}
 }
 
@@ -315,6 +337,11 @@ say :: proc(w: ^World, after: i64, kinds: []Want_Kind, closes := false, takes :=
 			fmt.sbprintf(&b, "POST /echo HTTP/1.1\r\nhost: a\r\nexpect: 100-continue\r\ncontent-length: 30\r\n\r\n")
 			k.pause = strings.builder_len(b)
 			for j in 0 ..< k.n { strings.write_byte(&b, big_byte(id, j)) }
+		case .Elsewhere: k.n = len(fmt.bprintf(text[:], "elsewhere %d", id)); fmt.sbprintf(&b, "GET /elsewhere/%d HTTP/1.1\r\nhost: a\r\n\r\n", id)
+		case .Elsewhere_With_A_Body:
+			k.n = len(fmt.bprintf(text[:], "elsewhere %d", id))
+			fmt.sbprintf(&b, "POST /elsewhere/%d HTTP/1.1\r\nhost: a\r\ncontent-length: 210\r\n\r\n", id)
+			for j in 0 ..< 210 { strings.write_byte(&b, big_byte(id, j)) }
 		case .Broken: k.status = 400; strings.write_string(&b, "GET /now/1 HTTP/1.1\r\nho st: a\r\n\r\n")
 		case .Long_Head:
 			k.status = 431

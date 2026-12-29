@@ -99,6 +99,12 @@ Bug :: enum {
 	Certificate_Of_The_First_Door,    // each door has its own
 	Session_Kept_To_The_End,          // what a connection had for TLS stays until the last completion has come
 	Sealed_Kept_By_The_Idle,          // nothing is to be done, and the memory for what was sent stays
+	// About connections that somebody else goes on with.
+	Left_And_Still_Read,              // a receive is armed, and takes what is his
+	Left_Before_The_Answers,          // the kernel is still sending the ones before
+	Left_Without_The_Rest,            // what had come behind the head is lost
+	Left_And_Closed,                  // the descriptor is his
+	Left_As_Half_A_Request,           // the client has said everything, and that is taken for the end of a request that is not whole
 	Only_Requests_Are_Paused,         // TLS answers whoever asks for new keys, and nobody looks whether he takes the answers
 }
 
@@ -127,6 +133,9 @@ Ticket :: struct { server: ^Server, user: io.User, turn: u32 }
 
 Config :: struct {
 	handler:     Handler,
+	takes:       proc(q: ^Request) -> bool,       // whether a request is answered here, as soon as its head is there. nil: each of them is. When this
+	                      // says no, its connection leaves for good, with everything that was read and not looked at. That is not for a door with TLS
+	leaves:      proc(fd: i32, door: int, head, rest: []u8),       // whoever goes on with it. The two texts belong together, and are gone after this
 	slots:       int,     // connections at once
 	buffers:     int,     // receive buffers, shared by all. A power of two
 	buffer_size: int,
@@ -150,7 +159,7 @@ Config :: struct {
 	h1_bug:      h1.Bug,  // see ../h1
 }
 
-State :: enum u8 { Free, Open, Lingering, Ending, Closing }
+State :: enum u8 { Free, Open, Lingering, Ending, Closing, Leaving }
 Fly   :: enum u8 { Recv, Send, Shutdown, Cancel, Unread, Untaken }
 
 Conn :: struct {
@@ -164,6 +173,7 @@ Conn :: struct {
 	shut:    bool,               // both ways: whatever still waits will end
 	paused:  bool,
 	waiting: bool,               // the answer comes later
+	going:   bool,               // the next request is for somebody else, and he gets the connection as soon as nothing is on its way
 	stale:   bool,               // more was sent since the kernel was asked what is not taken, so its answer says nothing any more
 	headless: bool,              // only the head of the answer is wanted
 	still:   bool,               // the long body lies where it is, and is sent from there
@@ -228,7 +238,7 @@ make_server :: proc(s: ^Server, config: Config, memory: runtime.Allocator, names
 	if s.direct_min <= 0 { s.direct_min = 16 << 10 }       // a send costs more than copying a short body
 	make_scratch(&s.scratch, 64 << 10, context.allocator)
 	h1.make_common(&s.http, names, tables, make([]h1.Memo, s.memo), s.head_max, s.body_max, s.extra_max)
-	s.http.bug = s.h1_bug
+	s.http.bug, s.http.takes = s.h1_bug, s.takes
 	s.conns = make([]Conn, s.slots)
 	due.make_table(&s.soon, s.slots, s.tick)
 	s.free = make([dynamic]u32, 0, s.slots)
@@ -408,6 +418,12 @@ completed :: proc(s: ^Server, c: ^Conn, done: io.Completion) {
 	case .Close:
 		release(s, c)
 		return
+	case .Leave:
+		rest := buf.bytes(c.input) if !planted(s, .Left_Without_The_Rest) else nil
+		s.leaves(c.fd, int(c.door), c.reader.part.text[:] if c.reader.part != nil else nil, rest)
+		if planted(s, .Left_And_Closed) { append(&s.ops, io.Op{kind = .Close, fd = c.fd, user = {kind = .Stray}}) }
+		release(s, c)
+		return
 	}
 	advance(s, c)
 }
@@ -492,12 +508,13 @@ waiting_out :: proc(c: ^Conn) -> int { return int(c.out.len - c.sent) + int(c.ne
 
 // ready says whether the next request may be looked at. Its answer has to come after all the others.
 @(private)
-ready :: proc(s: ^Server, c: ^Conn) -> bool { return c.state == .Open && !c.last && !c.dead && !c.waiting && c.big.left == 0 && waiting_out(c) < s.out_max }
+ready :: proc(s: ^Server, c: ^Conn) -> bool { return c.state == .Open && !c.last && !c.dead && !c.waiting && !c.going && c.big.left == 0 && waiting_out(c) < s.out_max }
 
 // requests reads as many as may be answered now. The time for one that is not whole begins with its first byte.
 @(private)
 requests :: proc(s: ^Server, c: ^Conn, data: []u8) -> (used: int) {
 	q := &s.request
+	q.door, q.tls = int(c.door), c.tls != nil
 	for used < len(data) && ready(s, c) {
 		fresh := !h1.begun(&c.reader)
 		n, event := h1.step(&s.http, &c.reader, q, data[used:], s.memory)
@@ -517,6 +534,12 @@ requests :: proc(s: ^Server, c: ^Conn, data: []u8) -> (used: int) {
 			handle(s, c, q)
 			h1.done(&c.reader)
 			if planted(s, .Pipeline_Stops) { return }
+		case .Away:
+			if c.tls == nil { c.going = true; return }
+			// Nobody else has the keys.
+			c.last = true
+			complain(s, c, 501)
+			return len(data)
 		}
 	}
 	return
@@ -526,7 +549,6 @@ requests :: proc(s: ^Server, c: ^Conn, data: []u8) -> (used: int) {
 handle :: proc(s: ^Server, c: ^Conn, q: ^Request) {
 	r := Response{status = 200, ticket = {s, user(s, c, .None), c.turn + 1}}
 	c.headless = h1.method(q) == "HEAD"
-	q.door, q.tls = int(c.door), c.tls != nil
 	{
 		// What the handler takes from here is gone after its answer.
 		context.temp_allocator = scratch_allocator(&s.scratch)
@@ -635,7 +657,7 @@ advance :: proc(s: ^Server, c: ^Conn) {
 			buf.drop(&c.input, used)
 		}
 		write(s, c)
-		if c.eof && !c.last && c.input.len == 0 && h1.begun(&c.reader) {
+		if c.eof && !c.last && c.input.len == 0 && h1.begun(&c.reader) && (!c.going || planted(s, .Left_As_Half_A_Request)) {
 			// Nothing more comes, and half a request is there. When it is wrong already, the client hears that.
 			c.last = true
 			if status := h1.stopped(&s.http, &c.reader, &s.request); status != 0 { complain(s, c, status) }
@@ -644,9 +666,11 @@ advance :: proc(s: ^Server, c: ^Conn) {
 		done := .Send not_in c.flying && waiting_out(c) == 0 && c.big.left == 0 && !c.waiting && !c.dead
 		if planted(s, .Shutdown_Before_The_End) && c.last && c.big.left == 0 && !c.waiting && c.next.len == 0 { done = true }
 		if planted(s, .Half_Close_Is_The_End) && c.eof { end(s, c) }
+		if planted(s, .Left_Before_The_Answers) && c.going { done = true }
 		switch {
 		case !done:
 		case c.last: finish(s, c)
+		case c.going: leave(s, c)
 		case c.eof: if !planted(s, .End_Not_Seen) { end(s, c) }
 		case c.input.len == 0: forget(s, c, false)      // nothing to do, but perhaps for a request that is not whole
 		}
@@ -740,7 +764,7 @@ seal :: proc(s: ^Server, c: ^Conn) {
 reading :: proc(s: ^Server, c: ^Conn) {
 	#partial switch c.state {
 	case .Open:
-		full := int(c.input.len) > s.in_max && !ready(s, c) && !c.last
+		full := int(c.input.len) > s.in_max && !ready(s, c) && !c.last || c.going
 		// A client can ask TLS for new keys again and again, and each time there is something to say. When it takes nothing of that, it is not heard.
 		if c.tls != nil && int(c.tls.out.len) > s.out_max && !c.last && !planted(s, .Only_Requests_Are_Paused) { full = true }
 		c.paused = full || c.paused && planted(s, .No_Receive_After_A_Pause)
@@ -769,6 +793,17 @@ finish :: proc(s: ^Server, c: ^Conn) {
 	c.quiet = s.now
 	if !planted(s, .Memory_Kept_To_The_End) { forget(s, c, true) }
 	if planted(s, .Lingering_Left_Out) { end(s, c) }
+}
+
+// leave gives the connection to somebody else, when the kernel has let go of everything: a receive that is armed would take what is his.
+@(private)
+leave :: proc(s: ^Server, c: ^Conn) {
+	left := c.flying
+	if planted(s, .Left_And_Still_Read) { left -= {.Recv, .Cancel} }
+	if planted(s, .Left_Before_The_Answers) { left -= {.Send} }
+	if left != {} { return }
+	append(&s.ops, io.Op{kind = .Leave, fd = c.fd, user = user(s, c, .Leave)})
+	c.state = .Leaving
 }
 
 @(private)
