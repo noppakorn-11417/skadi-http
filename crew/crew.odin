@@ -66,7 +66,10 @@ Crew :: struct {
 }
 
 Member :: struct {
-	using _:    struct #align (64) { load: int },   // connections that it has, or will get. Only this others look at
+	using _:    struct #align (64) {                // only this others look at:
+		load:   int,                                // connections that it has, or will get
+		others: int,                                // and that the program has there itself, see `have_besides` of ../rounds.odin
+	},
 	core:       core.Server,
 	loop:       loop.Loop,
 	crew:       ^Crew,
@@ -288,7 +291,9 @@ place :: proc(m: ^Member, x: Newcomer) {
 	best, least := 0, max(int)
 	for i in 1 ..= len(c.members) {
 		which := (c.last + i) % len(c.members)
-		if load := intrinsics.atomic_load_explicit(&c.members[which].load, .Relaxed); load < least { best, least = which, load }
+		one := &c.members[which]
+		load := intrinsics.atomic_load_explicit(&one.load, .Relaxed) + intrinsics.atomic_load_explicit(&one.others, .Relaxed)
+		if load < least { best, least = which, load }
 		if planted(c, .Everybody_To_The_Same) { best = 0; break }
 	}
 	c.last = best

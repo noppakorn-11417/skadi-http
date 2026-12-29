@@ -40,7 +40,7 @@ Fields :: struct {
 	headers: [MAX_HEADERS]Header,
 }
 
-MAX_HEADERS :: 100
+MAX_HEADERS :: 128
 MAX_HEAD    :: 16 << 10
 SLACK       :: 64
 

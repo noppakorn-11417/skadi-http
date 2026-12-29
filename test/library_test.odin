@@ -227,6 +227,36 @@ who_goes_elsewhere :: proc(t: ^testing.T) {
 	}
 }
 
+// Whoever comes goes to the thread that has the fewest, and there those count too that the program has itself.
+@(test)
+who_comes_goes_where_the_fewest_are :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()      // the one of the tests is for a single thread
+	@(static) came, begun: [2]int
+	came, begun = {}, {}
+	@(thread_local) number: int
+	s: skadi.Server
+	testing.expect_value(t, skadi.start(&s, {
+		address = "127.0.0.1", port = -1, threads = 2,
+		handler = proc(q: ^skadi.Request, r: ^skadi.Response) { sync.atomic_add(&came[number], 1); skadi.text(r, "") },
+		begins  = proc(l: ^skadi.Loop) {
+			number = 0 if sync.atomic_add(&begun[0], 1) == 0 else 1
+			if number == 1 { skadi.have_besides(l, 3) }
+			sync.atomic_add(&begun[1], 1)
+		},
+	}), skadi.Error.None)
+	for sync.atomic_load(&begun[1]) < 2 { time.sleep(time.Millisecond) }
+	c: [7]net.TCP_Socket
+	for &x, i in c {
+		x = connect(t, &s)
+		net.send_tcp(x, transmute([]u8)string("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+		for _ in 0 ..< 5000 { if sync.atomic_load(&came[0]) + sync.atomic_load(&came[1]) > i { break }; time.sleep(time.Millisecond) }
+	}
+	// Three go to the one that has nobody. From then on they take turns, and in the end both have five.
+	testing.expectf(t, came == {5, 2}, "%v came to the two of them", came)
+	for x in c { net.close(x) }
+	finish(&s)
+}
+
 // What RFC 3986 does not want in an address, and curl sends as it was typed.
 @(test)
 a_loose_address :: proc(t: ^testing.T) {
