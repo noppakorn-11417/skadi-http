@@ -462,6 +462,8 @@ run_flight :: proc(w: ^World, i: int) {
 		go_again(w, i)
 	case .Recv:
 		s := &w.socks[f.sock]
+		// It looks for a buffer before it looks whether anything is there.
+		if fresh && len(w.ring) == 0 { post(w, op.user, io.NO_BUFFERS); retire(w, f); return }
 		if s.arrived > s.read {
 			if len(w.ring) == 0 { post(w, op.user, io.NO_BUFFERS); retire(w, f); return }
 			id := w.ring[0]

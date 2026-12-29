@@ -80,7 +80,8 @@ somebody_else :: proc(fd: i32, door: int, head, rest: []u8) {
 	s := &w.socks[sock]
 	c := &w.clients[s.client]
 	if w.telling { tell(w, "server  gives client %d away, with %d and %d bytes", s.client, len(head), len(rest)) }
-	for f in w.flights { if f.used && (f.sock == sock || !f.began && has_descriptor(f.op) && f.op.fd == fd) { fail(w, "client %d is given away, and the kernel still has %v for it", s.client, f.op.kind); return } }
+	// Only the program waits, for a descriptor of its own that had this number before.
+	for f in w.flights { if f.used && f.op.kind != .Wait && (f.sock == sock || !f.began && has_descriptor(f.op) && f.op.fd == fd) { fail(w, "client %d is given away, and the kernel still has %v for it", s.client, f.op.kind); return } }
 	if w.f.by_ready {
 		if f := w.engine.fds[fd]; f.reads || f.sends || f.watched || f.readable || f.hup { fail(w, "client %d is given away, and the server still thinks of its descriptor", s.client); return }
 		if w.watches[fd].on { fail(w, "client %d is given away, and the kernel still tells the server of it", s.client); return }

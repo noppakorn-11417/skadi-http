@@ -509,6 +509,8 @@ round :: proc(w: ^World, who: int) {
 		t.phase += 1
 		at_most = loop.prepare(&t.m.loop)
 	}
+	// Whoever is called can have nothing to say. Then nothing happens, and nobody calls the next one.
+	if n := core.hungry_ones(t.server); at_most > 0 && n > 0 { fail(w, "thread %d sleeps, and %d stand in the line for a buffer", t.number, n); return }
 	send_letters(w)
 	if w.failure == "" { letters_arrived(w) }
 	if w.failure != "" { return }
@@ -691,6 +693,7 @@ chaos :: proc(w: ^World) {
 	}
 	w.config.stop_us, w.config.pace = i64(often(c, 0, 0, 30_000, 8_000)), i64(often(c, 0, 0, 5_000, 20_000))
 	w.config.direct_min = often(c, 1, 1, 100, 1 << 30)      // whether a body that stays is copied all the same
+	w.config.calls = often(c, 0, 1)
 	w.f.tolerance += 2 << w.config.tick        // whatever the server does by the clock is up to one tick late, and sometimes twice
 	if pick(c, 6) == 1 { w.f.stop_at = 1000 + i64(pick(c, 60_000)) }
 	w.f.aborted, w.f.empty, w.f.no_waits = percent(c), percent(c), often(c, 0, 0, 0, 2, 20)
