@@ -15,7 +15,8 @@ import skadi "../"
 _ :: posix // only the test with SKADI_STOPS_SLOWLY needs it
 
 PAGE := #load("library_test.odin")
-waiting: int       // so many have asked for /slow, whose answer takes a while
+waiting: [2]int                // so many have asked for /slow, whose answer takes a while. Each test that does so has a number of its own
+answering: sync.Wait_Group     // threads that still have a ticket
 
 handler :: proc(q: ^skadi.Request, r: ^skadi.Response) {
 	switch skadi.path(q) {
@@ -32,7 +33,8 @@ handler :: proc(q: ^skadi.Request, r: ^skadi.Response) {
 	case "/type":   v, _ := skadi.param(q, "t"); skadi.bytes(r, v, q.body)
 	case "/late", "/slow":
 		ticket := new_clone(skadi.later(r))
-		if skadi.path(q) == "/slow" { sync.atomic_add(&waiting, 1) }
+		if skadi.path(q) == "/slow" { who, _ := skadi.param(q, "who"); sync.atomic_add(&waiting[1 if who == "1" else 0], 1) }
+		sync.wait_group_add(&answering, 1)
 		thread.create_and_start_with_data(ticket, proc(data: rawptr) {
 			ticket := (^skadi.Ticket)(data)
 			time.sleep(30 * time.Millisecond)
@@ -42,6 +44,7 @@ handler :: proc(q: ^skadi.Request, r: ^skadi.Response) {
 			skadi.text(&r, "and once more")       // a ticket is only good once
 			skadi.answer(ticket^, r)
 			free(ticket)
+			sync.wait_group_done(&answering)
 		}, self_cleanup = true)
 	case:           r.status = 404
 	}
@@ -51,7 +54,21 @@ begin :: proc(t: ^testing.T, s: ^skadi.Server, threads := 2, engine := skadi.Eng
 	err := skadi.start(s, {address = "127.0.0.1", port = -1, threads = threads, handler = handler, body_max = 1000, engine = engine})
 	testing.expectf(t, err == nil, "it does not start: %v", err)
 }
-finish :: proc(s: ^skadi.Server) { skadi.stop(s); skadi.wait(s) }
+finish :: proc(s: ^skadi.Server) { skadi.stop(s); wait(s) }
+
+// wait is for a server that has to stop. A ticket is only good until the server is gone, so whoever still has one is through with it first.
+wait :: proc(s: ^skadi.Server) { sync.wait_group_wait(&answering); skadi.wait(s) }
+
+// so_many are in. Whoever has connected may still stand outside of the socket of one of the threads.
+so_many :: proc(s: ^skadi.Server) -> (n: int) { for &x in s.crew.members { n += sync.atomic_load(&x.load) }; return }
+
+// on_its_own is for a test that has a ring itself. The kernel tidies up after one when it likes, and interrupts the thread for that. The next test on
+// that thread would take it for the end of a connection.
+on_its_own :: proc(t: ^testing.T, test: proc(t: ^testing.T)) {
+	x := thread.create_and_start_with_poly_data2(t, test, proc(t: ^testing.T, test: proc(t: ^testing.T)) { test(t) }, init_context = context)
+	thread.join(x)
+	thread.destroy(x)
+}
 
 connect :: proc(t: ^testing.T, s: ^skadi.Server) -> net.TCP_Socket {
 	c, err := net.dial_tcp(net.IP4_Loopback, s.port)
@@ -158,7 +175,7 @@ nobody_has_clearly_more_than_the_others :: proc(t: ^testing.T) {
 	for &x in s.crew.members { load := sync.atomic_load(&x.load); least, most = min(least, load), max(most, load) }
 	testing.expectf(t, most <= least + least / 8 + 1, "one thread has %d of 80, and another one %d", most, least)
 	for c in clients { net.close(c) }
-	for _ in 0 ..< 200 { left := 0; for &x in s.crew.members { left += sync.atomic_load(&x.load) }; if left == 0 { return }; time.sleep(5 * time.Millisecond) }
+	for _ in 0 ..< 200 { if so_many(&s) == 0 { return }; time.sleep(5 * time.Millisecond) }
 	testing.fail_now(t, "somebody still counts for a thread after he has gone")
 }
 
@@ -215,10 +232,9 @@ the_end :: proc(t: ^testing.T) {
 	s: skadi.Server
 	begin(t, &s, threads = 2)
 	c := connect(t, &s)
-	net.send_tcp(c, transmute([]u8)string("GET /slow HTTP/1.1\r\nHost: a\r\n\r\n"))
+	net.send_tcp(c, transmute([]u8)string("GET /slow?who=0 HTTP/1.1\r\nHost: a\r\n\r\n"))
 	idle := connect(t, &s)
-	expect(t, ask(t, &s, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"), "200 OK", "hello")       // whoever came before is in
-	for sync.atomic_load(&waiting) == 0 { time.sleep(time.Millisecond) }
+	for sync.atomic_load(&waiting[0]) == 0 || so_many(&s) < 2 { time.sleep(time.Millisecond) }
 	skadi.stop(&s)
 	b := make([dynamic]u8, context.temp_allocator)
 	buffer: [512]u8
@@ -228,10 +244,9 @@ the_end :: proc(t: ^testing.T) {
 	testing.expect(t, n == 0, "who has nothing to do goes")
 	net.close(c); net.close(idle)
 	port := s.port
-	skadi.wait(&s)
+	wait(&s)
 	_, err := net.dial_tcp(net.IP4_Loopback, port)
 	testing.expect(t, err != nil, "somebody still listens")
-	time.sleep(40 * time.Millisecond)      // the thread that answers has to be gone before the memory is counted
 }
 
 // Some requests are for somebody else. He gets the socket and every byte from the first one of his request on, and the server has no more to do with
@@ -272,7 +287,7 @@ who_goes_elsewhere :: proc(t: ^testing.T) {
 			testing.expectf(t, strings.has_prefix(gone, "here are "), "%v, %d: %q", engine, i, gone)
 			expect(t, ask(t, &s, fmt.tprintf("GET /param?q=%d%s\r\n", i, H)), "200 OK", fmt.tprintf("[%d]", i))
 		}
-		testing.expect_value(t, went, 201)
+		testing.expect_value(t, sync.atomic_load(&went), 201)
 		finish(&s)
 	}
 }

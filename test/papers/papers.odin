@@ -8,6 +8,7 @@ import "core:crypto/x509"
 import "core:encoding/pem"
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import "../../tls"
 
@@ -16,7 +17,7 @@ Kind :: enum { P256, P384, Ed25519, RSA, P256_In_Full }
 @(private) count: u8
 
 make_one :: proc(kind: Kind, names: []string, allocator := context.allocator) -> tls.Certificate {
-	count += 1
+	number := sync.atomic_add(&count, 1) + 1      // some tests make them at the same time
 	secret, public: [128]u8
 	n, m := 32, 65
 	mine: x509.Private_Key
@@ -51,11 +52,11 @@ make_one :: proc(kind: Kind, names: []string, allocator := context.allocator) ->
 	mine.private, mine.public = secret[:n], public[:m] if kind != .Ed25519 else nil
 	theirs = {algorithm = mine.algorithm, rsa_n = mine.rsa_n, rsa_e = mine.rsa_e, ec_point = public[:m]}
 
-	called := []x509.DN_Attribute{{type = .Common_Name, value = fmt.tprintf("skadi test %d", count)}}
+	called := []x509.DN_Attribute{{type = .Common_Name, value = fmt.tprintf("skadi test %d", number)}}
 	san, bad := x509.marshal_ext_san(names, nil, false, context.temp_allocator)
 	assert(bad == .None)
 	body, worse := x509.marshal_tbs_certificate({
-		serial = {count}, signature_algorithm = how, issuer = called, subject = called, public_key = theirs, extensions = {san},
+		serial = {number}, signature_algorithm = how, issuer = called, subject = called, public_key = theirs, extensions = {san},
 		not_before = time.time_add(time.now(), -24 * time.Hour), not_after = time.time_add(time.now(), 24 * time.Hour),
 	}, context.temp_allocator)
 	assert(worse == .None)

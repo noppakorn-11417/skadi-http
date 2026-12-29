@@ -8,13 +8,13 @@ import "../io"
 
 // Two ask for a piece at the same time, and each for another size.
 @(test)
-nobody_gets_more_than_he_has_asked_for :: proc(t: ^testing.T) {
+nobody_gets_more_than_he_has_asked_for :: proc(t: ^testing.T) { on_its_own(t, proc(t: ^testing.T) {
 	SIZE :: 256
 	for by_ready in ([]bool{true, false}) {
 		if !by_ready && !engine.best().ring { continue }
 		e: engine.Engine
 		pool: [4 * SIZE]u8
-		if !engine.start(&e, by_ready, false, pool[:], SIZE, SIZE) { testing.fail_now(t, "the engine does not start") }
+		if !testing.expect(t, engine.start(&e, by_ready, false, pool[:], SIZE, SIZE), "the engine does not start") { return }
 		for i in 0 ..< 4 { engine.ask(&e, {kind = .Give, buffer = u16(i)}) }
 		most := [2]int{10, 60}
 		pairs: [2][2]posix.FD
@@ -40,4 +40,4 @@ nobody_gets_more_than_he_has_asked_for :: proc(t: ^testing.T) {
 		engine.destroy(&e)
 		for p in pairs { for fd in p { posix.close(fd) } }
 	}
-}
+}) }
