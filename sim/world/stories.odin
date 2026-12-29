@@ -9,7 +9,7 @@ import io "../../io"
 // Each is told four times: with the pretended io_uring and with the pretended epoll, and each of them once with a kernel that says
 // everything at once, and once with one that does or says a single thing for each call. That one also puts what comes into the same buffer,
 // one behind the other.
-TALES   :: 66
+TALES   :: 67
 STORIES :: 4 * TALES
 
 small_story :: proc(w: ^World, number: int) {
@@ -278,6 +278,12 @@ small_story :: proc(w: ^World, number: int) {
 		k.ahead, k.pace, k.gap = 2, k.wants[0].end, 2
 		k.breaks_at = k.wants[0].end + 1
 		if !w.f.by_ready { w.f.deaf = 100 }
+	case 66: // somebody breaks the rules, and takes nothing any more, also not what is wrong with him
+		k := say(w, 0, {big, now})
+		k.ahead, k.attack, k.attack_want = 2, .Flip, 1
+		k.stuck_at, k.window = 450, 40
+		w.f.send_buffer, w.f.receive_buffer = 64, 64
+		speak_tls(w)
 	}
 }
 

@@ -161,7 +161,7 @@ A router, middleware, cookies, compression and files from a disk are not planned
 
 - **The simulation** ([sim](sim/README.md)) is a kernel, a network, clients, a database and a program that only pretend, with up to three threads. It cuts every read and every write, delays, loses, reorders, refuses memory and lets clients disappear, 20,000 worlds a second. The same seed is the same world on every machine, so whatever goes wrong goes wrong again.
 - **Mistakes that are put in on purpose.** 155 of them, such as a buffer that goes back twice, a clock that is not stopped, or a bell that nobody rings. The simulation finds each, most of them within a hundred worlds. A test that cannot find a mistake is not worth much.
-- **Every way to change 264 small stories** in up to two places: 5 million in a minute and a half.
+- **Every way to change 268 small stories** in up to two places: 5 million in a minute and a half.
 - **The pretended kernel is held against the real ones** with 84 questions, such as "a receive waits, five bytes come, then a reset". io_uring, epoll and kqueue have answered them, and the pretended ones know every answer. Each push asks the kernels of GitHub's machines again, and `sim/ask.sh` asks yours.
 - **The parser** gets about 100,000 streams of requests, two thirds of them damaged, whole and in pieces of any size. The same bytes have to give the same answer, and a second parser has to agree.
 - **TLS** gets 839 questions that no good client asks, such as a ticket with one wrong bit, a hello that comes byte by byte, or new keys a thousand times in a row. Each has to end as RFC 9846 says.

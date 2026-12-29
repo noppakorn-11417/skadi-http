@@ -340,7 +340,7 @@ let_go :: proc(w: ^World, sock: int) {
 		return
 	}
 	if out_of_time(w) { if s.arrived > s.read { throw_away(w, sock) } else { s.shut = true; deliver(w, sock) }; return }
-	no_longer_than(w, s, w.config.linger_us)
+	no_longer_than(w, s, s.shut_at, w.config.linger_us)
 	// Who has said everything and has got everything is let go at once. When we have said goodbye first, the keys are gone, and a goodbye of the client
 	// cannot be read any more: then it takes until we have listened for long enough.
 	client := &w.clients[s.client]
@@ -355,10 +355,10 @@ out_of_time :: proc(w: ^World) -> bool { return w.config.stop_us > 0 && w.stoppe
 
 // no_longer_than: with somebody who has broken the rules nobody talks any longer than it takes to say so.
 @(private)
-no_longer_than :: proc(w: ^World, s: ^Socket, more: i64) {
+no_longer_than :: proc(w: ^World, s: ^Socket, since, more: i64) {
 	c := &w.clients[s.client]
 	if s.knows_at == 0 || TOLD[c.attack] == .Close_Notify || w.stalled || refused_since(&w.memory, s.accepted) { return }
-	if late := w.now - max(s.knows_at, s.sent_at, s.shut_at if more > 0 else 0); late > w.f.tolerance + more { fail(w, "client %d has done %v, and the server keeps its connection for %d us", s.client, c.attack, late) }
+	if late := w.now - max(s.knows_at, s.sent_at, since); late > w.f.tolerance + more { fail(w, "client %d has done %v, and the server keeps its connection for %d us", s.client, c.attack, late) }
 }
 
 throw_away :: proc(w: ^World, sock: int) {
@@ -554,6 +554,13 @@ let_in :: proc(w: ^World, door: int) -> (res: int, nobody: bool) {
 	return fd, false
 }
 
+// has_asked_for_the_end: a request that has no answer yet says that it is the last one. Its answer still counts, and nobody looks at what comes behind it.
+@(private)
+has_asked_for_the_end :: proc(c: ^Client) -> bool {
+	for k in c.wants[min(c.answered, c.attack_want):c.attack_want] { if k.close { return true } }
+	return false
+}
+
 // has_room: the kernel does not say so for every byte that the client takes. A third of its buffer has to be free.
 has_room :: proc(w: ^World, s: ^Socket) -> bool {
 	used := len(s.stream) - s.delivered
@@ -620,6 +627,12 @@ shut_down :: proc(w: ^World, sock: int, both: bool) -> int {
 	first := s.shut_at == 0
 	if first { s.shut_at = w.now }
 	deliver(w, sock)
-	if first { no_longer_than(w, s, 0) }
+	client := &w.clients[s.client]
+	switch {
+	case !first || out_of_time(w) && has_asked_for_the_end(client):
+	// Whoever does not take what is wrong with him has the time of a slow reader. The server looks four times in it.
+	case s.rest > 0 || s.delivered < len(s.stream): no_longer_than(w, s, client.moved_at, w.config.write_us + w.config.write_us / 4)
+	case: no_longer_than(w, s, 0, 0)
+	}
 	return 0
 }
