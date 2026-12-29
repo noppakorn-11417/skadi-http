@@ -27,6 +27,8 @@ Pair :: struct {
 	failed:           bool,
 	alert:            tls.Alert,
 	now:              i64,
+	name:             string,           // whom the client wants
+	came_back:        bool,             // the last connection of `first` was a short one
 	done:             bool,             // the line has looked at everything itself
 	cut:              Cut,
 }
@@ -58,14 +60,14 @@ pair_make :: proc() -> ^Pair {
 	p.mine.trust = proc(name: string, certificate: []u8) -> bool { seen = certificate[0]; return name != "bad.test" }
 	seeded(&p.ratchet, 1_000_000, 1, 2, 3)
 	p.cfg.ratchet = &p.ratchet
-	p.now = 1_000_000
+	p.now, p.name = 1_000_000, "a.test"
 	return p
 }
 
 // begin makes both sides, and leaves the hello of the client in its `out`.
-begin :: proc(p: ^Pair, name := "a.test") {
+begin :: proc(p: ^Pair, name := "") {
 	p.server, p.client = new(tls.Conn), new(tls.Conn)
-	assert(tls.accept(p.server, &p.cfg, context.allocator, p.now) && tls.connect(p.client, &p.mine, name, context.allocator, p.now, &p.wallet))
+	assert(tls.accept(p.server, &p.cfg, context.allocator, p.now) && tls.connect(p.client, &p.mine, name if name != "" else p.name, context.allocator, p.now, &p.wallet))
 }
 
 to_server :: proc(p: ^Pair, b: []u8) { append(&p.wire, ..b) }
@@ -208,6 +210,10 @@ RULES := []Rule {
 	{"5.1", "a piece of a message that has no bytes", .Unexpected_Message, false, proc(p: ^Pair) { begin(p); to_server(p, record(22, nil)) }},
 	{"5.1", "the same, sealed", .Unexpected_Message, false, proc(p: ^Pair) { after(p, 22, nil) }},
 	{"5.1", "half a message, and then data", .Unexpected_Message, false, proc(p: ^Pair) { opened(p); tls.say_anything(p.client, 22, {24, 0}); tls.say_anything(p.client, 23, {'q'}); send_out(p) }},
+	{"5.1", "half a message, then a word that counts for nothing, and the other half", .Unexpected_Message, false, proc(p: ^Pair) { opened(p); tls.say_anything(p.client, 22, {24, 0}); tls.say_anything(p.client, 21, {1, 90}); tls.say_anything(p.client, 22, {0, 1, 0}); send_out(p) }},
+	{"5.1", "half a hello, then the word that means nothing, and the other half", .Unexpected_Message, false, proc(p: ^Pair) { begin(p); empty(p.client); b := p.client.hand.mine.hello[:]; to_server(p, record(22, b[:90])); to_server(p, record(20, {1})); to_server(p, record(22, b[90:])) }},
+	{"5.1", "the same with the second hello", .Unexpected_Message, false, proc(p: ^Pair) { in_between(p, record(20, {1})) }},
+	{"5.1", "half of the second hello, and then data that comes too early", .Unexpected_Message, false, proc(p: ^Pair) { x: [40]u8; in_between(p, record(23, x[:])) }},
 	{"5.1", "a message for new keys in two pieces", .None, false, proc(p: ^Pair) { opened(p); tls.say_anything(p.client, 22, {24, 0}); tls.say_anything(p.client, 22, {0, 1, 0}); tls.next_keys(p.client); send_out(p) }},
 	{"5.1", "something behind the hello in the same record", .Unexpected_Message, false, proc(p: ^Pair) { begin(p); b := slice.clone_to_dynamic(p.client.hand.mine.hello[:]); append(&b, 20, 0); empty(p.client); to_server(p, record(22, b[:])) }},
 	{"5.1", "something behind new keys in the same record", .Unexpected_Message, false, proc(p: ^Pair) { after(p, 22, {24, 0, 0, 1, 0, 24}) }},
@@ -246,6 +252,9 @@ RULES := []Rule {
 	{"4.1.3", "no extensions, as before TLS 1.3", .Protocol_Version, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { clear(&h.extensions) }) }},
 	{"4.2", "something behind the list of an extension", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { find(h, 10).body = by(0, 2, 0, 29, 9) }) }},
 	{"4.2", "an extension twice", .Illegal_Parameter, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { append(&h.extensions, find(h, 10)^) }) }},
+	{"4.2", "one that nobody knows, twice", .Illegal_Parameter, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { append(&h.extensions, Extension{0xffff, nil}, Extension{0xffff, by(1)}) }) }},
+	{"4.2", "3,000 extensions", .None, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { for i in 0 ..< 3000 { append(&h.extensions, Extension{1000 + i, nil}) } }) }},
+	{"4.2", "3,000 extensions, and the first of them once more", .Illegal_Parameter, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { for i in 0 ..< 3000 { append(&h.extensions, Extension{1000 + i, nil}) }; append(&h.extensions, Extension{1000, nil}) }) }},
 	{"4.2", "names that nobody knows, everywhere", .None, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) {
 		inject_at(&h.extensions, 0, Extension{0x2a2a, by()}); append(&h.extensions, Extension{0x9a9a, by(0)})
 		find(h, 43).body = by(6, 0x3a, 0x3a, 3, 4, 3, 3)
@@ -265,6 +274,9 @@ RULES := []Rule {
 	{"4.2.8", "a point that is not on P-256", .Illegal_Parameter, false, proc(p: ^Pair) { p.cfg.groups = ONLY_P256; hello(p, proc(h: ^Parts) { b := make([]u8, 71); b[1], b[3], b[5], b[6], b[9] = 69, 23, 65, 4, 1; find(h, 51).body = b }) }},
 	{"4.2.8", "a key with no bytes", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { find(h, 51).body = by(0, 4, 0, 29, 0, 0) }) }},
 	{"4.2.8", "a list of keys that is cut", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { find(h, 51).body = by(0, 5, 0, 29, 0, 32, 1) }) }},
+	{"4.2.8", "a key that is cut, behind the one that we take", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { behind_the_key(h, {0, 23, 0, 65, 4}) }) }},
+	{"4.2.8", "a key with no bytes, behind the one that we take", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { behind_the_key(h, {0, 23, 0, 0}) }) }},
+	{"4.2.8", "a key for a group that nobody knows, behind the one that we take", .None, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { behind_the_key(h, {0x5a, 0x5a, 0, 1, 0}) }) }},
 	{"4.2.8", "a list of keys that is empty, so we ask", .None, false, proc(p: ^Pair) { p.mine.shares = 0; begin(p) }},
 	{"4.2.8", "a key for another group, so we ask", .None, false, proc(p: ^Pair) { p.cfg.groups = ONLY_P256; begin(p) }},
 	{"9.2", "no groups", .Missing_Extension, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { drop(h, 10) }) }},
@@ -273,8 +285,12 @@ RULES := []Rule {
 	{"RFC 6066", "a name with no letters", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { find(h, 0).body = by(0, 3, 0, 0, 0) }) }},
 	{"RFC 6066", "a name that is cut", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { find(h, 0).body = by(0, 4, 0, 0, 5, 'a') }) }},
 	{"RFC 6066", "no name", .None, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { drop(h, 0) }) }},
+	{"RFC 6066", "two names", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { find(h, 0).body = by(0, 8, 0, 0, 1, 'a', 0, 0, 1, 'b') }) }},
+	{"RFC 6066", "a byte behind the name", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { find(h, 0).body = by(0, 5, 0, 0, 1, 'a', 0) }) }},
+	{"RFC 6066", "a name of a kind that there is not", .Decode_Error, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { find(h, 0).body = by(0, 4, 1, 0, 1, 'a') }) }},
 	{"RFC 7301", "no protocol in common", .No_Application_Protocol, false, proc(p: ^Pair) { p.cfg.protocols, p.mine.protocols = H2, H3; begin(p) }},
 	{"RFC 7301", "a protocol without a name", .Decode_Error, false, proc(p: ^Pair) { p.cfg.protocols, p.mine.protocols = H2, H2; hello(p, proc(h: ^Parts) { find(h, 16).body = by(0, 4, 0, 2, 'h', '2') }) }},
+	{"RFC 7301", "a protocol without a name, and a server that has none", .Decode_Error, false, proc(p: ^Pair) { p.mine.protocols = H2; hello(p, proc(h: ^Parts) { find(h, 16).body = by(0, 4, 0, 2, 'h', '2') }) }},
 	{"RFC 7301", "a server without protocols", .None, false, proc(p: ^Pair) { p.mine.protocols = H2; begin(p) }},
 
 	// What the server says, record by record
@@ -300,7 +316,30 @@ RULES := []Rule {
 	{"4.1.4", "another suite the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { h.suites = by(0x13, 0x02) }) }},
 	{"4.1.4", "two keys the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { e := find(h, 51); all := e.body[2:]; n := len(all) + 5; e.body = slice.concatenate([][]u8{{u8(n >> 8), u8(n)}, all, {0, 29, 0, 1, 0}}) }) }},
 	{"4.1.4", "it wants to send data early the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { append(&h.extensions, Extension{42, by()}) }) }},
+	{"4.1.2", "another random the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { h.random[31] ~= 1 }) }},
+	{"4.1.2", "another session the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { h.session[0] ~= 1 }) }},
+	{"4.1.2", "no session the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { h.session = nil }) }},
+	{"4.1.2", "one suite more the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { h.suites = slice.concatenate([][]u8{h.suites, {0x13, 0x04}}) }) }},
+	{"4.1.2", "another name the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { find(h, 0).body[5] ~= 1 }) }},
+	{"4.1.2", "no name the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { drop(h, 0) }) }},
+	{"4.1.2", "one group more the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { find(h, 10).body = by(0, 6, 0, 29, 0, 23, 0, 24) }) }},
+	{"4.1.2", "other signatures the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { find(h, 13).body = by(0, 2, 4, 3) }) }},
+	{"4.1.2", "other versions the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { find(h, 43).body = by(4, 3, 4, 3, 3) }) }},
+	{"4.1.2", "another way to come back the second time", .Illegal_Parameter, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { find(h, 45).body = by(2, 1, 0) }) }},
+	{"4.1.2", "another protocol the second time", .Illegal_Parameter, false, proc(p: ^Pair) { p.cfg.protocols, p.mine.protocols = H2, H2; again(p, proc(h: ^Parts) { find(h, 16).body = by(0, 3, 2, 'h', '3') }) }},
+	{"4.1.2", "no protocol the second time", .Illegal_Parameter, false, proc(p: ^Pair) { p.cfg.protocols, p.mine.protocols = H2, H2; again(p, proc(h: ^Parts) { drop(h, 16) }) }},
+	{"4.1.2", "it is longer the second time, which is allowed", .None, false, proc(p: ^Pair) { again(p, proc(h: ^Parts) { append(&h.extensions, Extension{21, make([]u8, 100)}) }, true) }},
+	{"4.1.4", "records with nothing in them instead of the second hello", .Unexpected_Message, false, proc(p: ^Pair) { p.cfg.groups = ONLY_P256; hello(p, proc(h: ^Parts) { append(&h.extensions, Extension{42, nil}) }); server_reads(p); to_server(p, record(23, nil)) }},
+	{"4.1.4", "records that are too short to be sealed", .Unexpected_Message, false, proc(p: ^Pair) { p.cfg.groups = ONLY_P256; hello(p, proc(h: ^Parts) { append(&h.extensions, Extension{42, nil}) }); server_reads(p); x: [16]u8; to_server(p, record(23, x[:])) }},
 	{"4.1.4", "data instead of the second hello", .Unexpected_Message, false, proc(p: ^Pair) { p.cfg.groups = ONLY_P256; begin(p); send_out(p); server_reads(p); x: [40]u8; to_server(p, record(23, x[:])) }},
+
+	// What we say goes out sealed, or not at all
+	{"4.4.3", "our key cannot sign", .Internal_Error, false, proc(p: ^Pair) {
+		@(static) lame: [1]tls.Certificate
+		lame[0] = certificates[0]; lame[0].key.key = 0
+		p.cfg.certificates = lame[:]
+		begin(p); send_out(p); server_reads(p); kinds(p, by(22, 20, 23)); assert(len(said(p.server)) < 200, "no more than an alert")
+	}},
 
 	// The end of the handshake
 	{"4.4.4", "a Finished that proves nothing", .Decrypt_Error, false, proc(p: ^Pair) { begin(p); p.client.hand.mine.lies = true }},
@@ -376,14 +415,34 @@ kinds :: proc(p: ^Pair, want: []u8) {
 	fmt.assertf(string(got[:]) == string(want), "records %v and not %v", got[:], want)
 }
 
-// again is for the second hello.
-again :: proc(p: ^Pair, how: proc(h: ^Parts)) {
+// again is for the second hello. The client knows of what is allowed, so both still have the same script.
+again :: proc(p: ^Pair, how: proc(h: ^Parts), is_allowed := false) {
 	p.cfg.groups = ONLY_P256
 	begin(p); send_out(p); server_reads(p); client_reads(p)
 	h := apart(slice.clone(p.client.hand.mine.hello[:]))
 	how(&h)
+	msg := together(h)
+	if is_allowed { p.client.hand.script = p.server.hand.script; crypt.script_add(&p.client.hand.script, msg) }
 	empty(p.client)
-	to_server(p, record(20, {1})); to_server(p, record(22, together(h)))
+	to_server(p, record(20, {1})); to_server(p, record(22, msg))
+}
+
+// in_between puts a record between the two halves of the second hello.
+in_between :: proc(p: ^Pair, b: []u8) {
+	p.cfg.groups = ONLY_P256
+	hello(p, proc(h: ^Parts) { append(&h.extensions, Extension{42, nil}) })
+	server_reads(p); client_reads(p)
+	msg := slice.clone(p.client.hand.mine.hello[:])
+	empty(p.client)
+	to_server(p, record(20, {1})); to_server(p, record(22, msg[:90])); to_server(p, b); to_server(p, record(22, msg[90:]))
+}
+
+// behind_the_key puts something behind the first key of the client.
+behind_the_key :: proc(h: ^Parts, b: []u8) {
+	e := find(h, 51)
+	all := e.body[2:]
+	n := len(all) + len(b)
+	e.body = slice.concatenate([][]u8{{u8(n >> 8), u8(n)}, all, b})
 }
 
 main :: proc() {
@@ -392,7 +451,7 @@ main :: proc() {
 		for &x, j in der { x = u8(j * 7 + i) }
 		der[0] = FIRST[i]
 		if !crypt.PRETENDED { panic("this is for the pretended cryptography") }
-		c.names, c.message = NAMES[i], tls.certificate_message({der})
+		c.names, c.message, c.mark = NAMES[i], tls.certificate_message({der}), tls.mark_of(der)
 		crypt.signer_read(&c.key, der)
 	}
 	good, total := 0, 0
@@ -421,6 +480,9 @@ main :: proc() {
 	good += fine; total += all
 	right, tried := sides()
 	fmt.println(right, "of", tried, "questions about threads and new certificates have the right answer")
+	good += right; total += tried
+	right, tried = ratchets()
+	fmt.println(right, "of", tried, "times the keys for tickets are the same, whoever was asleep")
 	good += right; total += tried
 	if good != total { os.exit(1) }
 	fmt.println("all", total, "are right")

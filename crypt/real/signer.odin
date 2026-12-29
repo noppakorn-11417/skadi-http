@@ -3,6 +3,7 @@ package skadi_crypt_real
 import "core:crypto/ecdsa"
 import "core:crypto/ed25519"
 import "core:crypto/hash"
+import "core:crypto/hmac"
 import "core:crypto/rsa"
 import "core:crypto/x509"
 import secec "core:crypto/_weierstrass"
@@ -113,9 +114,9 @@ sign :: proc(k: ^Signer, proof: []u8, r: kinds.Random, signature: []u8) -> (n: i
 		key := k.ec._impl.(secec.Scalar_p256r1) or_return
 		hashed: [32]u8
 		hash.hash_bytes_to_buffer(.SHA256, proof, hashed[:])
-		chance: [48]u8 = ---
-		for { random(r, chance[:]); watched.told(chance[:], "the random number of a signature"); if watched.is_right(p256.sign(&key, hashed[:], &chance, (^[64]u8)(&raw))) { break } }
-		wipe(&chance, size_of(chance))
+		number: [48]u8 = ---
+		for { number_for(&key, &hashed, r, &number); if watched.is_right(p256.sign(&key, hashed[:], &number, (^[64]u8)(&raw))) { break } }
+		wipe(&number, size_of(number))
 		secec.sc_clear(&key)
 	}
 	watched.known(raw[:])
@@ -131,6 +132,22 @@ sign :: proc(k: ^Signer, proof: []u8, r: kinds.Random, signature: []u8) -> (n: i
 	}
 	signature[0], signature[1] = 0x30, u8(n - 2)
 	return n, true
+}
+
+// number_for makes the secret number of a signature out of the key, of what is signed and of 32 random bytes. Two signatures with the same number give away
+// the key, and random bytes can come a second time: somebody may copy a machine while it runs, and start both. Then the number is still another one,
+// unless the same is signed once more, and that gives the same signature. core:crypto does the same for P-384.
+@(private)
+number_for :: proc(key: ^secec.Scalar_p256r1, hashed: ^[32]u8, r: kinds.Random, number: ^[48]u8) {
+	secret: [32]u8 = ---
+	b: [16 + 32 + 32]u8
+	copy(b[:], "skadi signature ")
+	random(r, b[16:][:32])
+	copy(b[48:], hashed[:])
+	secec.sc_bytes(secret[:], key)
+	hmac.sum(.SHA384, number[:], b[:], secret[:])
+	watched.told(number[:], "the number of a signature")
+	wipe(&secret, size_of(secret))
 }
 
 // names_of says for whom a certificate is, and whether it is one. The names lie in memory of `context.temp_allocator`, or in the certificate.

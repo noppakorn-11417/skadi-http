@@ -181,6 +181,7 @@ signer_read :: proc(k: ^Signer, key: []u8) -> bool {
 	return len(b) > 0
 }
 sign :: proc(k: ^Signer, proof: []u8, r: kinds.Random, signature: []u8) -> (n: int, ok: bool) {
+	if k.key == 0 { return }                    // no real one is zero, so a test can have a signature that fails
 	give(eat(k.key, proof), signature[:70])
 	return 70, true
 }

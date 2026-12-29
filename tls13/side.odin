@@ -18,6 +18,7 @@ Side :: struct {
 For_Tests :: struct {
 	random:       crypt.Random,
 	most_records: u64,         // with one key. 0: as many as are safe
+	longest:      i64,         // for so long tickets come out of tickets. 0: a week
 }
 
 @(private)
@@ -38,7 +39,7 @@ server :: proc(config: tls.Config, test: For_Tests = {}) -> (side: ^tls.Side, er
 	s, bad := new(Side)
 	if bad != nil { return nil, .No_Memory }
 	s.side = {
-		begin = begin, end = end, renew = renew, free = free_side,
+		begin = begin, end = end, renew = renew, free = free_side, look = look,
 		accept = accept_session,
 		step = proc(s: ^tls.Session, data: []u8) -> (int, tls.Event, []u8) { return step((^Conn)(s), data) },
 		seal = proc(s: ^tls.Session, text: []u8) -> bool { return seal((^Conn)(s), text) },
@@ -64,9 +65,17 @@ renew :: proc(side: ^tls.Side, certificates: []tls.Certificate) -> tls.Error {
 	set.memory = s.memory
 	set.certificates = make([]Certificate, len(certificates))
 	if set.certificates == nil { let_go(set); return .No_Memory }
+	marks: crypt.Script
+	crypt.script_start(&marks, .AES_128)
 	for c, i in certificates {
-		if err := certificate_make(&set.certificates[i], c.chain, c.key, s.test.random); err != .None { let_go(set); return err }
+		x := &set.certificates[i]
+		if err := certificate_make(x, c.chain, c.key, s.test.random); err != .None { let_go(set); return err }
+		crypt.script_add(&marks, x.mark[:])
 	}
+	all, chance: [32]u8
+	crypt.script_now(&marks, all[:])
+	crypt.random(s.test.random, chance[:])
+	tls.wheel_is_for(&s.wheel, &all, &chance)
 	tls.put(&s.sets, set)
 	return .None
 }
@@ -86,8 +95,10 @@ begin :: proc(side: ^tls.Side, protocols: []string, memory: runtime.Allocator) -
 	if err != nil || h == nil { return nil, false }
 	h.memory = memory
 	config_default(&h.config)
-	h.config.protocols, h.config.random, h.config.ratchet = protocols, s.test.random, &h.ratchet
+	h.config.protocols, h.config.random = protocols, s.test.random
+	if s.wheel.on { h.config.ratchet = &h.ratchet }
 	if s.test.most_records > 0 { h.config.most_records = s.test.most_records }
+	if s.test.longest > 0 { h.config.longest = s.test.longest }
 	return h, true
 }
 
@@ -102,10 +113,17 @@ end :: proc(side: ^tls.Side, here: rawptr) {
 }
 
 @(private)
-accept_session :: proc(side: ^tls.Side, here: rawptr, memory: runtime.Allocator, now: i64) -> ^tls.Session {
+look :: proc(side: ^tls.Side, here: rawptr, now: i64) {
 	s, h := (^Side)(side), (^Here)(here)
-	if tls.newest(&s.sets, &h.set) { h.config.certificates = h.set.mine.certificates }
+	// With other certificates come other keys, also in the middle of a period.
+	if tls.newest(&s.sets, &h.set) { h.config.certificates, h.ratchet.seconds = h.set.mine.certificates, 0 }
 	tls.wheel_turn(&s.wheel, &h.ratchet, now)
+}
+
+@(private)
+accept_session :: proc(side: ^tls.Side, here: rawptr, memory: runtime.Allocator, now: i64) -> ^tls.Session {
+	look(side, here, now)
+	h := (^Here)(here)
 	c, err := new(Conn, memory)
 	if err != nil || c == nil { return nil }
 	if !accept(c, &h.config, memory, now) { free(c, memory); return nil }
@@ -113,11 +131,12 @@ accept_session :: proc(side: ^tls.Side, here: rawptr, memory: runtime.Allocator,
 	return c
 }
 
-// what_it_has is for the simulation: the memory of the certificates that a thread has now, and the period of its keys for tickets.
-what_it_has :: proc(here: rawptr) -> (certificates: []u8, period: i64) {
+// what_it_has is for judges, and for a thief: the memory of the certificates that a thread has now, whether these are the newest ones, and its keys for
+// tickets with their period.
+what_it_has :: proc(side: ^tls.Side, here: rawptr) -> (certificates: []u8, newest: bool, period: i64, keys: [2][32]u8) {
 	h := (^Here)(here)
 	n := len(h.config.certificates) * size_of(Certificate)
-	return ([^]u8)(raw_data(h.config.certificates))[:n], h.ratchet.period
+	return ([^]u8)(raw_data(h.config.certificates))[:n], h.set.mine == (^Side)(side).sets.now, h.ratchet.period, h.ratchet.keys
 }
 
 @(private)

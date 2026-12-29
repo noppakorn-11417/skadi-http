@@ -68,12 +68,13 @@ Socket :: struct {
 	refused:   bool,
 	known:     int,      // so much of it the server knows by now
 	knows_at:  i64,      // and since then what its client has done
-	read_at:   i64,      // when it took something last
 	said_all:  bool,     // the server has said goodbye, or ends the connection
 	heard:     int,      // so much it knew by then
 	decided:   bool,     // it ends the connection
 	behind:    bool,     // and not all of what it wanted to say had arrived by then, as far as it knew
 	untaken:   int,      // the last answer to how much that is
+	all_taken: i64,      // when the kernel said last that this is nothing
+	rest:      int,      // so much of what the server has said last the kernel has not taken yet
 	shut_at:   i64,      // when it said that nothing more comes, and when it let go
 	gone_at:   i64,
 	came_at:   i64,
@@ -149,6 +150,7 @@ socket_of :: proc(w: ^World, slot: u32) -> ^Socket {
 
 wake :: proc(w: ^World, t: ^Side, at: i64) {
 	soonest := max(at, t.sleeps)          // whatever comes while it does not run, it hears later
+	if w.f.behind == t.number && t.number > 0 { soonest += 10 }
 	if soonest >= t.wake_at || t.over { return }
 	t.wake_at = soonest
 	plan(w, soonest, .Wake, t.number)
@@ -269,7 +271,9 @@ decides :: proc(w: ^World, s: ^Socket) {
 	if w.clients[s.client].shaken_at == 0 { judge_the_handshake(w, s) }
 	s.decided = true
 	if !s.said_all { s.said_all, s.heard = true, s.known }
-	s.behind = s.untaken > 0 || s.delivered < len(s.stream) || s.side >= 0 && .Send in w.sides[s.side].server.conns[s.slot].flying
+	s.behind = s.untaken > 0 || s.delivered < len(s.stream)
+	// Whoever has taken all that there is does not have to go because our own kernel is slow to take the rest.
+	if s.rest > 0 && !s.behind && !s.reset && !refused_since(&w.memory, s.accepted) && !out_of_time(w) { fail(w, "client %d has taken everything, and has to go before the kernel takes the last %d bytes", s.client, s.rest) }
 }
 
 // says_the_last: after a goodbye the server reads nothing that counts.
@@ -279,11 +283,12 @@ says_the_last :: proc(w: ^World, s: ^Socket) {
 	if x := w.sides[s.side].server.conns[s.slot].tls; x != nil && x.silent { s.said_all, s.heard = true, s.known }
 }
 
-// judge_the_handshake: it has its time, however somebody makes it longer.
+// judge_the_handshake: it has its time, however somebody makes it longer. Only when the client has taken all that there is, and the kernel takes the rest a
+// few bytes at a time, it is not the client that takes so long.
 @(private)
 judge_the_handshake :: proc(w: ^World, s: ^Socket) {
 	if w.tls.sides[w.clients[s.client].door] == nil || s.accepted == 0 || s.decided || w.stalled { return }
-	if late := w.now - s.accepted - w.config.shake_us; late > w.f.tolerance + 2 * core.AGAIN { fail(w, "the time for the handshake of client %d is up since %d us", s.client, late) }
+	if late := w.now - max(s.accepted + w.config.shake_us, s.all_taken); late > w.f.tolerance + 2 * core.AGAIN { fail(w, "the time for the handshake of client %d is up since %d us", s.client, late) }
 }
 
 // has_descriptor: a cancel with a target finds it by its name, also when the descriptor is closed already.
@@ -331,7 +336,7 @@ let_go :: proc(w: ^World, sock: int) {
 	if s.told_at > 0 && !w.stalled { if late := w.now - s.told_at; late > w.f.tolerance { fail(w, "client %d is gone and the server knows it, and keeps its connection for %d us", s.client, late) } }
 	if s.reset {
 		// When the server ends, nobody waits long for one who is gone, also when the kernel has kept that for itself.
-		if w.stopped_at > 0 && !w.stalled { if late := w.now - max(s.reset_at, w.stopped_at, s.read_at); late > 2 * w.config.knock_us + w.f.tolerance { fail(w, "client %d is gone for %d us, and the server has to end and waits for it", s.client, late) } }
+		if w.stopped_at > 0 && !w.stalled { if late := w.now - max(s.reset_at, w.stopped_at); late > 2 * w.config.knock_us + w.f.tolerance { fail(w, "client %d is gone for %d us, and the server has to end and waits for it", s.client, late) } }
 		return
 	}
 	if out_of_time(w) { if s.arrived > s.read { throw_away(w, sock) } else { s.shut = true; deliver(w, sock) }; return }
@@ -339,7 +344,7 @@ let_go :: proc(w: ^World, sock: int) {
 	// Who has said everything and has got everything is let go at once. When we have said goodbye first, the keys are gone, and a goodbye of the client
 	// cannot be read any more: then it takes until we have listened for long enough.
 	client := &w.clients[s.client]
-	if (s.ended || client.only_a_word && s.ended_at > 0) && s.arrived == s.read && s.delivered == len(s.stream) && !w.stalled && w.memory.refused == 0 && client.worst < w.config.write_us - w.f.tolerance {
+	if (s.ended || client.only_a_word && s.ended_at > 0) && s.arrived == s.read && s.delivered == len(s.stream) && !w.stalled && !refused_since(&w.memory, s.accepted) && client.worst < w.config.write_us - w.f.tolerance {
 		if late := w.now - max(s.ended_at, s.taken_at, s.accepted, s.last_ask, client.moved_at, s.sent_at if !s.ended else 0); late > w.f.tolerance + (w.config.linger_us if !s.ended else 0) { fail(w, "client %d has everything, and the server keeps its connection for %d us", s.client, late) }
 	}
 	if s.arrived > s.read { throw_away(w, sock) } else { s.shut = true; deliver(w, sock) }
@@ -352,7 +357,7 @@ out_of_time :: proc(w: ^World) -> bool { return w.config.stop_us > 0 && w.stoppe
 @(private)
 no_longer_than :: proc(w: ^World, s: ^Socket, more: i64) {
 	c := &w.clients[s.client]
-	if s.knows_at == 0 || TOLD[c.attack] == .Close_Notify || w.stalled || w.memory.refused > 0 { return }
+	if s.knows_at == 0 || TOLD[c.attack] == .Close_Notify || w.stalled || refused_since(&w.memory, s.accepted) { return }
 	if late := w.now - max(s.knows_at, s.sent_at, s.shut_at if more > 0 else 0); late > w.f.tolerance + more { fail(w, "client %d has done %v, and the server keeps its connection for %d us", s.client, c.attack, late) }
 }
 
@@ -464,7 +469,7 @@ run_flight :: proc(w: ^World, i: int) {
 			said := io.filled(&w.pieces[id], n, full) if w.f.dense else 0
 			w.owner[id] = .Queue
 			copy(core.buffer_of(w.server, id)[from:], w.clients[s.client].wire[s.read:][:n])
-			s.read, s.read_at = s.read + n, w.now
+			s.read += n
 			// There is room again for what the client wants to send.
 			look(w, s.client)
 			if chance(&w.c, w.f.end_recv) { post(w, op.user, n, {.Buffer}, id, said); retire(w, f); return }
@@ -556,7 +561,11 @@ has_room :: proc(w: ^World, s: ^Socket) -> bool {
 }
 
 // untaken is how much of what the server has sent the client has not got yet.
-untaken :: proc(s: ^Socket) -> int { s.untaken = len(s.stream) - s.delivered; return s.untaken }
+untaken :: proc(s: ^Socket) -> int {
+	s.untaken = len(s.stream) - s.delivered
+	if s.untaken == 0 { s.all_taken = here.now }
+	return s.untaken
+}
 
 // put_out is a send: how many bytes the kernel has taken, or why not. When its buffer is `full` it has to wait. A `fresh` one takes
 // whatever room there is.
@@ -565,12 +574,14 @@ put_out :: proc(w: ^World, sock: int, data: []u8, fresh := true) -> (res: int, f
 	says_the_last(w, s)
 	if s.reset { res = io.PIPE if s.told || w.f.mac else io.RESET; s.told = true; if w.f.by_ready && s.told_at == 0 { s.told_at = w.now }; return res, false }
 	if s.shut { return io.PIPE, false }
+	s.rest = len(data)
 	room := w.f.send_buffer - (len(s.stream) - s.delivered)
 	if room <= 0 || !fresh && !has_room(w, s) { return 0, true }
 	if !is_live(&w.memory, data) && !stays(data) { fail(w, "the kernel sends from memory that was given back"); return 0, true }
 	n := some(w, min(room, len(data)), w.f.short)
 	if s.delivered == len(s.stream) { w.clients[s.client].moved_at = w.now }
 	append(&s.stream, ..data[:n])
+	s.rest -= n
 	s.sent_at = w.now
 	if s.side < 0 || w.server.conns[s.slot].tls == nil || !w.server.conns[s.slot].tls.silent { s.taken_at = w.now }
 	deliver(w, sock)
@@ -580,7 +591,9 @@ put_out :: proc(w: ^World, sock: int, data: []u8, fresh := true) -> (res: int, f
 // unread is how much has come that nobody has taken, or that the client is gone. That is said once, by whoever asks first.
 unread :: proc(w: ^World, sock: int) -> int {
 	s := &w.socks[sock]
-	if s.arrived > s.read || !s.reset || s.told && !w.f.mac { return s.arrived - s.read }
+	// What lies there does not hide that nobody is behind it any more: whoever asks looks for an error too. The kernel forgets that with the
+	// question, and only that of macOS says it again when nothing is left.
+	if !s.reset || s.told && (s.arrived > s.read || !w.f.mac) { return s.arrived - s.read }
 	s.told = true
 	if w.f.by_ready && s.told_at == 0 { s.told_at = w.now }
 	return io.RESET
@@ -604,8 +617,9 @@ shut_down :: proc(w: ^World, sock: int, both: bool) -> int {
 		return io.NOT_CONNECTED
 	}
 	s.shut = true
-	if s.shut_at == 0 { s.shut_at = w.now }
+	first := s.shut_at == 0
+	if first { s.shut_at = w.now }
 	deliver(w, sock)
-	if !both { no_longer_than(w, s, 0) }
+	if first { no_longer_than(w, s, 0) }
 	return 0
 }

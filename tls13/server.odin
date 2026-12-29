@@ -14,44 +14,43 @@ accept :: proc(c: ^Conn, config: ^Config, memory: runtime.Allocator, now: i64) -
 
 @(private)
 Hello :: struct {
-	session, suites, groups, shares, schemes, protocols, tickets, proofs: []u8,
+	session, suites, packing, names, groups, schemes, protocols, versions, ways, shares, tickets, proofs: []u8,
 	name:       string,
 	before:     int,      // so many bytes of the message come before the proofs of its tickets
 	early, dhe: bool,
 }
 
+// read_hello finds everything in the first message, and looks whether it is whole: also what this server does not need, such as a key behind the one that
+// it takes. After that a list only has to be gone through. Its 8 KB of stack are free again before the cryptography begins, so that `burn` of ../crypt
+// still reaches below everything.
 @(private)
-read_hello :: proc(msg: []u8) -> (h: Hello, a: Alert) {
+read_hello :: #force_no_inline proc(msg: []u8) -> (h: Hello, a: Alert) {
 	r := Reader{b = msg[4:]}
 	version := number(&r, 2)
 	take(&r, 32)
 	h.session = list(&r, 1)
 	h.suites  = list(&r, 2)
-	packing  := list(&r, 1)
-	if r.bad || len(h.session) > 32 || len(h.suites) < 2 || len(h.suites) & 1 == 1 || len(packing) == 0 { return h, .Decode_Error }
+	h.packing = list(&r, 1)
+	if r.bad || len(h.session) > 32 || len(h.suites) < 2 || len(h.suites) & 1 == 1 || len(h.packing) == 0 { return h, .Decode_Error }
 	if len(r.b) == 0 { return h, .Protocol_Version }     // no extensions at all: TLS 1.2 or older
 	exts := Reader{b = list(&r, 2)}
 	if r.bad || len(r.b) != 0 { return h, .Decode_Error }
 
-	seen: [64]int
-	count := 0
-	has13, has_modes: bool
+	seen: [1024]u64          // one bit for each extension that there can be. None may come twice, also of those that nobody here knows
 	for len(exts.b) > 0 {
 		id := number(&exts, 2)
 		e := list(&exts, 2)
 		if exts.bad { return h, .Decode_Error }
-		for s in seen[:count] { if s == id { return h, .Illegal_Parameter } }
-		if count == len(seen) { return h, .Decode_Error }
-		seen[count] = id
-		count += 1
+		if seen[id >> 6] >> uint(id & 63) & 1 == 1 { return h, .Illegal_Parameter }
+		seen[id >> 6] |= 1 << uint(id & 63)
 		ok := true
 		switch id {
 		case 0:
-			names: []u8
-			names, ok = all_of(e, 2)
-			n := Reader{b = names}
+			// Once there were to be several kinds of names, and there never was another one. So everybody takes one name and nothing behind it.
+			h.names, ok = all_of(e, 2)
+			n := Reader{b = h.names}
 			if number(&n, 1) == 0 { h.name = string(list(&n, 2)) }
-			ok &&= !n.bad && len(h.name) > 0
+			ok &&= !n.bad && len(h.name) > 0 && len(n.b) == 0
 		case 10:
 			h.groups, ok = all_of(e, 2)
 			ok &&= len(h.groups) >= 2 && len(h.groups) & 1 == 0
@@ -60,7 +59,7 @@ read_hello :: proc(msg: []u8) -> (h: Hello, a: Alert) {
 			ok &&= len(h.schemes) >= 2 && len(h.schemes) & 1 == 0
 		case 16:
 			h.protocols, ok = all_of(e, 2)
-			ok &&= len(h.protocols) >= 2
+			ok &&= entries(h.protocols, 0, 1, 1, 0) > 0
 		case 41:
 			// It proves everything before it, so it has to be the last one.
 			if len(exts.b) != 0 { return h, .Illegal_Parameter }
@@ -68,31 +67,40 @@ read_hello :: proc(msg: []u8) -> (h: Hello, a: Alert) {
 			h.tickets = list(&p, 2)
 			h.before = len(msg) - len(p.b)
 			h.proofs = list(&p, 2)
-			ok = !p.bad && len(p.b) == 0 && len(h.tickets) >= 7 && len(h.proofs) >= 33
+			n := entries(h.tickets, 0, 2, 1, 4)
+			ok = !p.bad && len(p.b) == 0 && n > 0 && n == entries(h.proofs, 0, 1, 32, 0)
 		case 42: h.early, ok = true, len(e) == 0
 		case 43:
-			v: []u8
-			v, ok = all_of(e, 1)
-			ok &&= len(v) >= 2 && len(v) & 1 == 0
-			has13 = has16(v, 0x0304)
+			h.versions, ok = all_of(e, 1)
+			ok &&= len(h.versions) >= 2 && len(h.versions) & 1 == 0
 		case 45:
-			v: []u8
-			v, ok = all_of(e, 1)
-			ok &&= len(v) > 0
-			has_modes = true
-			for m in v { if m == 1 { h.dhe = true } }
+			h.ways, ok = all_of(e, 1)
+			ok &&= len(h.ways) > 0
+			for way in h.ways { h.dhe |= way == 1 }
 		case 51:
 			h.shares, ok = all_of(e, 2)
-			if ok && h.shares == nil { h.shares = e[:0] }
+			ok &&= entries(h.shares, 2, 2, 1, 0) >= 0
 		}
 		if !ok { return h, .Decode_Error }
 	}
-	if !has13 { return h, .Protocol_Version }
-	if version != 0x0303 || len(packing) != 1 || packing[0] != 0 { return h, .Illegal_Parameter }
-	has_shares := false
-	for s in seen[:count] { if s == 51 { has_shares = true } }
-	if h.groups == nil || !has_shares || h.schemes == nil && h.tickets == nil || h.tickets != nil && !has_modes { return h, .Missing_Extension }
+	if !has16(h.versions, 0x0304) { return h, .Protocol_Version }
+	if version != 0x0303 || len(h.packing) != 1 || h.packing[0] != 0 { return h, .Illegal_Parameter }
+	if h.groups == nil || h.shares == nil || h.schemes == nil && h.tickets == nil || h.tickets != nil && h.ways == nil { return h, .Missing_Extension }
 	return h, .None
+}
+
+// what_stays is a digest of everything in a hello that has to be the same when we ask again: whatever this server looks at, but for the keys, the tickets
+// and the word about early data. Of an extension that nobody here knows, nobody can say whether it may change.
+@(private)
+what_stays :: proc(msg: []u8, h: ^Hello) -> (d: [32]u8) {
+	s: crypt.Script
+	crypt.script_start(&s, .AES_128)
+	for x in ([?][]u8{msg[4:38], h.session, h.suites, h.packing, h.names, h.groups, h.schemes, h.protocols, h.versions, h.ways}) {
+		crypt.script_add(&s, {u8(x == nil), u8(len(x) >> 8), u8(len(x))})
+		crypt.script_add(&s, x)
+	}
+	crypt.script_now(&s, d[:])
+	return
 }
 
 // So much data may come that a client has sent too early: what a server takes at most by default, and what is around it.
@@ -104,6 +112,7 @@ client_hello :: proc(c: ^Conn, msg: []u8) -> Alert {
 	h, bad := read_hello(msg)
 	if bad != .None { return bad }
 	cfg, hand, second := c.config, c.hand, c.state == .Hello_Again
+	if second && what_stays(msg, &h) != hand.stays && !tls.planted(.Second_Hello_Not_Compared) { return .Illegal_Parameter }
 
 	suite := Suite.None
 	for ours in cfg.suites { if has16(h.suites, int(ours)) { suite = ours; break } }
@@ -111,14 +120,10 @@ client_hello :: proc(c: ^Conn, msg: []u8) -> Alert {
 	if second && suite != c.suite { return .Illegal_Parameter }
 	c.suite = suite
 
+	c.protocol = ""
 	if h.protocols != nil && len(cfg.protocols) > 0 {
-		c.protocol = ""
-		for ours in cfg.protocols {
-			for n := (Reader{b = h.protocols}); len(n.b) > 0; {
-				theirs := string(list(&n, 1))
-				if n.bad || theirs == "" { return .Decode_Error }
-				if theirs == ours && c.protocol == "" { c.protocol = ours }
-			}
+		all: for ours in cfg.protocols {
+			for n := (Reader{b = h.protocols}); len(n.b) > 0; { if string(list(&n, 1)) == ours { c.protocol = ours; break all } }
 		}
 		if c.protocol == "" && !tls.planted(.Any_Protocol) { return .No_Application_Protocol }
 	}
@@ -130,9 +135,7 @@ client_hello :: proc(c: ^Conn, msg: []u8) -> Alert {
 		if !has16(h.groups, int(ours)) { continue }
 		if wanted == .None { wanted = ours }
 		for s := (Reader{b = h.shares}); len(s.b) > 0; {
-			g, k := number(&s, 2), list(&s, 2)
-			if s.bad || len(k) == 0 { return .Decode_Error }
-			if g == int(ours) { key, chosen = k, ours; break outer }
+			if g, k := number(&s, 2), list(&s, 2); g == int(ours) { key, chosen = k, ours; break outer }
 		}
 	}
 	if wanted == .None { return .Handshake_Failure }
@@ -140,50 +143,51 @@ client_hello :: proc(c: ^Conn, msg: []u8) -> Alert {
 		if second { return .Illegal_Parameter }
 		c.group = wanted
 		hand.early = EARLY if h.early else 0
+		hand.stays = what_stays(msg, &h)
 		return ask_again(c, msg, h.session)
 	}
 	if second && (chosen != c.group || len(h.shares) != 4 + len(key) || h.early) { return .Illegal_Parameter }
 	c.group = chosen
 	if !hand.begun { crypt.script_start(&hand.script, c.suite); hand.begun = true }
 
-	known: [crypt.MOST_HASH]u8
+	// Whoever comes with a ticket has seen a certificate before. It is only good as long as this server would show the same one again.
+	certificate, named := certificate_for(cfg, h.name, h.schemes)
+	known: Kept
 	defer crypt.wipe(&known, size_of(known))
 	which := -1
-	if h.tickets != nil && h.dhe && cfg.ratchet != nil {
-		if which, bad = ticket_choose(c, msg, &h, &known); bad != .None { return bad }
+	if h.tickets != nil && h.dhe && cfg.ratchet != nil && certificate != nil {
+		if which, bad = ticket_choose(c, msg, &h, certificate, &known); bad != .None { return bad }
 	}
 	c.resumed = which >= 0
 	if !c.resumed {
 		if h.schemes == nil { return .Missing_Extension }
-		hand.chosen, hand.named = certificate_for(cfg, h.name, h.schemes)
-		if hand.chosen == nil { return .Handshake_Failure }
-	}
+		if certificate == nil { return .Handshake_Failure }
+		hand.shown = hand.now
+	} else { hand.shown = known.shown }
+	hand.mark = certificate.mark
 	hand.early = EARLY if h.early else 0
 	hand.dhe = h.dhe
 	crypt.script_add(&hand.script, msg)
-	return answer(c, h.session, key, known[:crypt.hash_size(suite)] if c.resumed else nil, which)
+	if !c.resumed { return answer(c, h.session, key, certificate, named, nil, -1) }
+	return answer(c, h.session, key, nil, false, known.secret[:crypt.hash_size(suite)], which)
 }
 
 // ticket_choose takes the first ticket that is ours. Then the client has to prove that it knows what is in it.
 @(private)
-ticket_choose :: proc(c: ^Conn, msg: []u8, h: ^Hello, known: ^[crypt.MOST_HASH]u8) -> (which: int, a: Alert) {
-	which = -1
+ticket_choose :: proc(c: ^Conn, msg: []u8, h: ^Hello, certificate: ^Certificate, known: ^Kept) -> (which: int, a: Alert) {
 	n := crypt.hash_size(c.suite)
 	ids, proofs := Reader{b = h.tickets}, Reader{b = h.proofs}
-	for i := 0; len(ids.b) > 0; i += 1 {
+	for i := 0; len(ids.b) > 0 && i < MOST_TRIED; i += 1 {
 		id := list(&ids, 2)
 		number(&ids, 4)          // how old the client thinks that it is. Only early data needs that
 		proof := list(&proofs, 1)
-		if ids.bad || proofs.bad || len(id) == 0 || len(proof) < 32 { return -1, .Decode_Error }
-		if which >= 0 || i >= MOST_TRIED { continue }
-		suite, ok := ticket_open(c, id, c.hand.now, known)
-		if !ok || crypt.hash_size(suite) != n { continue }
+		if !ticket_open(c.config, id, c.hand.now, known) || crypt.hash_size(known.suite) != n { continue }
+		if known.mark != certificate.mark && !tls.planted(.Ticket_For_Any_Certificate) { continue }
 		right: [crypt.MOST_HASH]u8
-		proof_of_a_ticket(c.suite, &c.hand.script, msg[:h.before], known[:n], right[:n])
-		if !crypt.same(right[:n], proof) { return -1, .Decrypt_Error }
-		which = i
+		proof_of_a_ticket(c.suite, &c.hand.script, msg[:h.before], known.secret[:n], right[:n])
+		return i, .None if crypt.same(right[:n], proof) else .Decrypt_Error
 	}
-	return which, .None if len(proofs.b) == 0 else .Decode_Error
+	return -1, .None
 }
 
 // proof_of_a_ticket signs all messages so far and the hello up to its proofs with the secret of a ticket.
@@ -255,10 +259,9 @@ server_hello :: proc(c: ^Conn, random, session, share: []u8, which: int) -> (sta
 // answer says everything that a server has to say: its key, and either its certificate with the proof that it has the key
 // of that, or that it knows the ticket. All of it goes out at once.
 @(private)
-answer :: proc(c: ^Conn, session, theirs, known: []u8, which: int) -> Alert {
+answer :: proc(c: ^Conn, session, theirs: []u8, certificate: ^Certificate, named: bool, known: []u8, which: int) -> Alert {
 	cfg, hand, n := c.config, c.hand, crypt.hash_size(c.suite)
-	certificate := hand.chosen.message if !c.resumed else nil
-	flight := 4 + 2 + 4 + 9 + len(c.protocol) + len(certificate) + 8 + crypt.MOST_SIGNATURE + 4 + n
+	flight := 4 + 2 + 4 + 9 + len(c.protocol) + (len(certificate.message) if certificate != nil else 0) + 8 + crypt.MOST_SIGNATURE + 4 + n
 	if !room(c, 128 + len(session) + crypt.MOST_SHARE + flight + (flight / MAX_TEXT + 1) * AROUND) { return .Internal_Error }
 
 	share: [crypt.MOST_SHARE]u8 = ---
@@ -278,19 +281,19 @@ answer :: proc(c: ^Conn, session, theirs, known: []u8, which: int) -> Alert {
 	buf.append(&c.out, {23, 3, 3, 0, 0})
 	mark := int(c.out.len)
 	a := len(c.protocol)
-	size := (7 + a if a > 0 else 0) + (4 if hand.named && !c.resumed else 0)
+	size := (7 + a if a > 0 else 0) + (4 if named else 0)
 	buf.append(&c.out, {8, 0, 0, u8(size + 2), 0, u8(size)})
-	if hand.named && !c.resumed { buf.append(&c.out, {0, 0, 0, 0}) }
+	if named { buf.append(&c.out, {0, 0, 0, 0}) }
 	if a > 0 { buf.append(&c.out, {0, 16, 0, u8(a + 3), 0, u8(a + 1), u8(a)}); buf.append(&c.out, transmute([]u8)c.protocol) }
-	buf.append(&c.out, certificate)
+	if certificate != nil { buf.append(&c.out, certificate.message) }
 	crypt.script_add(&hand.script, buf.bytes(c.out)[mark:])
-	if !c.resumed {
+	if certificate != nil {
 		text: [64 + 34 + crypt.MOST_HASH]u8
 		signature: [crypt.MOST_SIGNATURE]u8 = ---
-		l, signed := crypt.sign(&hand.chosen.key, signed_text(c, &text), cfg.random, signature[:])
-		if !signed { return .Internal_Error }
+		l, signed := crypt.sign(&certificate.key, signed_text(c, &text), cfg.random, signature[:])
+		if !signed { c.out.len = u32(start); return .Internal_Error }       // nothing of this is sealed yet, so nothing of it may go out
 		mark = int(c.out.len)
-		scheme := u16(hand.chosen.key.scheme)
+		scheme := u16(certificate.key.scheme)
 		buf.append(&c.out, {15, 0, u8((l + 4) >> 8), u8(l + 4), u8(scheme >> 8), u8(scheme), u8(l >> 8), u8(l)})
 		buf.append(&c.out, signature[:l])
 		crypt.script_add(&hand.script, buf.bytes(c.out)[mark:])
@@ -332,18 +335,21 @@ client_finished :: proc(c: ^Conn, msg: []u8) -> Alert {
 @(private)
 give_tickets :: proc(c: ^Conn, count: int) {
 	if !room(c, AROUND + count * (18 + MOST_TICKET)) { return }
-	n := crypt.hash_size(c.suite)
-	master, secret, digest: [crypt.MOST_HASH]u8
-	defer { crypt.wipe(&master, size_of(master)); crypt.wipe(&secret, size_of(secret)) }
-	crypt.script_now(&c.hand.script, digest[:n])
-	label(c.suite, c.hand.secret[:n], "res master", digest[:n], master[:n])
-	life := c.config.ratchet.seconds
+	hand, n := c.hand, crypt.hash_size(c.suite)
+	// A ticket out of a ticket gets no older than the first one may: sooner or later everybody has to see a certificate again.
+	life := min(c.config.ratchet.seconds, hand.shown + c.config.longest - hand.now)
+	if life <= 0 { return }
+	master, digest: [crypt.MOST_HASH]u8
+	kept := Kept{suite = c.suite, made = hand.now, shown = hand.shown, mark = hand.mark}
+	defer { crypt.wipe(&master, size_of(master)); crypt.wipe(&kept, size_of(kept)) }
+	crypt.script_now(&hand.script, digest[:n])
+	label(c.suite, hand.secret[:n], "res master", digest[:n], master[:n])
 	start := int(c.out.len)
 	buf.append(&c.out, {23, 3, 3, 0, 0})
 	for i in 0 ..< count {
-		label(c.suite, master[:n], "resumption", {u8(i)}, secret[:n])
+		label(c.suite, master[:n], "resumption", {u8(i)}, kept.secret[:n])
 		ticket: [MOST_TICKET]u8
-		l := ticket_seal(c, secret[:n], c.hand.now, &ticket)
+		l := ticket_seal(c.config, &kept, &ticket)
 		add: [4]u8
 		crypt.random(c.config.random, add[:])
 		buf.append(&c.out, {4, 0, u8((l + 14) >> 8), u8(l + 14), u8(life >> 24), u8(life >> 16), u8(life >> 8), u8(life)})

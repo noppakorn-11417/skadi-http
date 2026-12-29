@@ -148,7 +148,7 @@ record :: proc(c: ^Conn, data: []u8) -> (used: int, event: Event, text: []u8) {
 	body := data[HEAD:used]
 
 	if sealed {
-		if c.state == .Hello_Again && skip_early(c, size) { return used, .Next, nil }
+		if c.state == .Hello_Again && c.part.len == 0 && skip_early(c, size) { return used, .Next, nil }
 		if c.state <= .Hello_Again || c.state == .Answer { return fail(c, .Unexpected_Message) }
 		if size < TAG + 1 { return fail(c, .Bad_Record_Mac) }
 		end := size - TAG
@@ -165,6 +165,8 @@ record :: proc(c: ^Conn, data: []u8) -> (used: int, event: Event, text: []u8) {
 		if len(body) > MAX_TEXT { return fail(c, .Record_Overflow) }
 		if kind == 20 { return fail(c, .Unexpected_Message) }
 	}
+	// A message may come in several records, but nothing else may come between them.
+	if c.part.len > 0 && kind != 22 && !tls.planted(.Something_In_Between) { return fail(c, .Unexpected_Message) }
 
 	switch kind {
 	case 20:
@@ -183,7 +185,7 @@ record :: proc(c: ^Conn, data: []u8) -> (used: int, event: Event, text: []u8) {
 		c.silent = true
 		return used, .Failed, nil
 	case 23:
-		if c.state != .Open || c.part.len > 0 { return fail(c, .Unexpected_Message) }
+		if c.state != .Open { return fail(c, .Unexpected_Message) }
 		if len(body) > 0 { c.idle = 0 } else if !brings_something(c) { return fail(c, .Unexpected_Message) }
 		return used, .Data, body
 	case 22:
@@ -204,9 +206,10 @@ must_be_sealed :: proc(c: ^Conn) -> bool { return c.state == .Open || c.state ==
 @(private)
 brings_something :: proc(c: ^Conn) -> bool { c.idle += 1; return c.idle <= MOST_IDLE || tls.planted(.Nothing_For_Ever) }
 
+// skip_early says whether this can be data that came too early, and counts it. The smallest record that somebody can seal has one byte in it.
 @(private)
 skip_early :: proc(c: ^Conn, size: int) -> bool {
-	if c.hand == nil || c.hand.early < size { return false }
+	if c.hand == nil || size < TAG + 1 || c.hand.early < size { return false }
 	c.hand.early -= size
 	return true
 }
@@ -272,6 +275,7 @@ message :: proc(c: ^Conn, msg: []u8) -> Alert {
 	if !brings_something(c) { return .Unexpected_Message }
 	keys_next(c, &c.rx)
 	if msg[4] == 1 && !tls.planted(.Owed_Keys_Forgotten) { c.owes = true }
+	when tls.PLANTED { if c.owes && tls.at_once && !update(c, false) { return .Internal_Error } }
 	return .None
 }
 
@@ -296,6 +300,7 @@ update :: proc(c: ^Conn, wanted: bool) -> bool {
 	if !room(c, AROUND + 5) { return false }
 	seal_record(c, 22, {24, 0, 0, 1, u8(wanted)})
 	keys_next(c, &c.tx)
+	crypt.burn()
 	c.owes = false
 	return true
 }

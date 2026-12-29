@@ -56,14 +56,19 @@ let_go :: proc(x: ^$T) -> bool { if x == nil { return false }; x.held -= 1; retu
 
 // Ratchet has the keys that seal tickets: one for this period of time and one for the period before. Each comes out of the one before it, and that
 // one is forgotten, so whoever steals the keys of today cannot open a ticket of last week. Whoever begins with the same seed at the same `origin`
-// has the same keys at any time, and never has to ask anybody. A period on the way costs less than a microsecond, so a year of two hours each costs
-// a few milliseconds.
+// has the same keys at any time, and never has to ask anybody.
+//
+// So whoever begins has to go through all periods since the origin. To make that short there is a second one, which goes a long stretch with every step
+// and gives the first key of each. A step costs less than a microsecond: with two hours for a period that is half a millisecond at most, whatever year
+// it is, and with a second 15 ms for each year.
 Ratchet :: struct {
 	period:  i64,
 	seconds: i64,              // how long one lasts. A ticket lives at least so long and at most twice
 	keys:    [2][32]u8,
+	next:    [32]u8,           // from which all keys of the next stretch come
 	out_of:  Out_Of,
 }
+STRETCH :: 1024                // so many periods
 
 // Out_Of makes one secret out of another one and a name. Nobody can go back.
 Out_Of :: #type proc(from: ^[32]u8, name: string, to: ^[32]u8)
@@ -75,35 +80,68 @@ ratchet_start :: proc(r: ^Ratchet, seed: ^[32]u8, origin, seconds: i64, out_of: 
 	r.period, r.seconds, r.out_of = origin / seconds, seconds, out_of
 	out_of(seed, "skadi seed", &r.keys[0])
 	out_of(&r.keys[0], "skadi old", &r.keys[1])        // nobody has sealed with this one
+	out_of(seed, "skadi stretch", &r.next)
 }
 
 // ratchet_turn goes on to the period of `now`. It never goes back: when the clock does, the keys stay what they are.
 ratchet_turn :: proc(r: ^Ratchet, now: i64) {
-	for r.period < now / r.seconds && !planted(.Keys_Of_Tickets_Stay) {
+	last := now / r.seconds
+	for r.period < last && !planted(.Keys_Of_Tickets_Stay) {
 		r.keys[1] = r.keys[0]
-		r.out_of(&r.keys[1], "skadi next", &r.keys[0])
-		r.period += 1
+		// Where the next stretch begins. It can go there at once when the period before the last one is not on the way.
+		stretch := (r.period / STRETCH + 1) * STRETCH
+		r.period = stretch if stretch < last else r.period + 1
+		if r.period < stretch { r.out_of(&r.keys[1], "skadi next", &r.keys[0]); continue }
+		r.out_of(&r.next, "skadi first", &r.keys[0])
+		r.out_of(&r.next, "skadi stretch", &r.next)
 	}
 }
 
 // Wheel is the ratchet of a side. Every thread has a copy, and this one is never older than the newest of them.
-Wheel :: struct { lock: sync.Mutex, ratchet: Ratchet }
+Wheel :: struct {
+	on, own: bool,             // there are tickets, and nobody else has this seed
+	lock:    sync.Mutex,       // of the rest
+	ratchet: Ratchet,
+	is_for:  [32]u8,           // a digest of the certificates under which these keys seal
+}
 
 wheel_start :: proc(w: ^Wheel, config: Config, chance: ^[32]u8, out_of: Out_Of) {
-	seed := config.seed if config.seed != {} else chance^
-	ratchet_start(&w.ratchet, &seed, ORIGIN, config.tickets if config.tickets > 0 else TWO_HOURS, out_of)
+	w.on, w.own = config.tickets >= 0, config.seed == {}
+	seed := chance^ if w.own else config.seed
+	ratchet_start(&w.ratchet, &seed, ORIGIN, min(config.tickets, WEEK) if config.tickets > 0 else TWO_HOURS, out_of)
 	wipe(&seed, size_of(seed))
 	wipe(chance, size_of(chance^))
 }
 
 // wheel_turn gives a thread the keys of now. A copy that has none yet has no seconds either.
 wheel_turn :: proc(w: ^Wheel, mine: ^Ratchet, now: i64) {
-	if mine.seconds > 0 && mine.period >= now / mine.seconds { return }
-	if planted(.Own_Keys_For_Tickets) { if mine.seconds == 0 { mine^ = w.ratchet; mine.period = now / mine.seconds }; ratchet_turn(mine, now); return }
+	if mine.seconds > 0 && mine.period >= now / mine.seconds || !w.on { return }
+	when PLANTED {
+		if bug == .Own_Keys_For_Tickets {
+			first := mine.seconds == 0
+			if first { mine^ = w.ratchet }
+			ratchet_turn(mine, now)
+			if first { copies += 1; mine.keys[0][0] ~= copies; mine.next[0] ~= copies }
+			return
+		}
+	}
 	sync.lock(&w.lock)
 	ratchet_turn(&w.ratchet, now)
 	mine^ = w.ratchet
 	sync.unlock(&w.lock)
+}
+
+// wheel_is_for says which certificates come now, before anybody has them. When they are others than before, all keys are forgotten and there are new ones,
+// and no ticket of before is good any more: whoever could steal the old certificate could steal the keys too. A seed from outside stays, because
+// other servers have the same one.
+wheel_is_for :: proc(w: ^Wheel, certificates: ^[32]u8, chance: ^[32]u8) {
+	sync.lock(&w.lock)
+	if w.own && w.is_for != {} && w.is_for != certificates^ && !planted(.Stolen_Keys_Stay_Good) {
+		ratchet_start(&w.ratchet, chance, w.ratchet.period * w.ratchet.seconds, w.ratchet.seconds, w.ratchet.out_of)
+	}
+	w.is_for = certificates^
+	sync.unlock(&w.lock)
+	wipe(chance, size_of(chance^))
 }
 
 wipe :: proc "contextless" (p: rawptr, n: int) { intrinsics.mem_zero_volatile(p, n) }

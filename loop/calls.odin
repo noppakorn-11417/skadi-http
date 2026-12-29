@@ -15,7 +15,8 @@ after :: proc { after_0, after_1, after_2 }
 // end, and whoever called keeps what he wanted to give away.
 tell  :: proc { tell_0, tell_1, tell_2 }
 
-// wait_for calls once, when the descriptor can be read or written, or when the limit is up. One may wait to read and one to write.
+// wait_for calls once, when the descriptor can be read or written, or when the limit is up. One may wait to read and one to write: a second one is a
+// mistake that ends the program, and says where.
 wait_for :: proc { wait_for_0, wait_for_1, wait_for_2 }
 
 // watch calls in every round in which the descriptor can be read, or written, until it is taken back. Who does not read what is there is

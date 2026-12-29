@@ -6,7 +6,7 @@
 //	TLS 1.2 and 1.3              nobody should speak what is older
 //	ECDHE and an AEAD            for TLS 1.2, as in Mozilla's "intermediate". TLS 1.3 has only such ones
 //	no renegotiation, no compression
-//	tickets                      with keys that turn, see tickets.odin
+//	tickets                      with keys that turn, and an end, see tickets.odin
 //
 // OpenSSL never sees a socket. What it reads is the piece that `step` got, and what it writes goes to the end of `out`.
 package skadi_openssl
@@ -50,20 +50,26 @@ Conn :: struct {
 	ssl:    rawptr,
 	here:   ^Here,
 	memory: runtime.Allocator,
+	now:    i64,               // when it began
 	come:   []u8,              // what is left of the piece that came
 	turn:   u32,               // of the shelf, when it began
+	idle:   int,               // so many records in a row had nothing for the server, but new keys for example
+	front:   int,              // so many of the five bytes in front of a record are there
+	missing: int,              // and so many of those behind them are not
 	deaf:   bool,
 	broken: bool,              // there was no memory for `out`
 }
 
-@(private) TEXT :: 1 << 14    // so much is in one record at most
+@(private) TEXT      :: 1 << 14    // so much is in one record at most
+@(private) FRONT     :: 5
+@(private) MOST_IDLE :: 32         // so many records may bring nothing, or a client keeps us busy with them. As in ../tls13
 
 @(private) CIPHERS :: "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"
 
 // The numbers of its macros.
-@(private) MODE, SESSION_CACHE, SERVERNAME_CALLBACK, MIN_VERSION, VERSION_12, VERSION_13 :: 33, 44, 53, 123, 0x0303, 0x0304
-@(private) NO_COMPRESSION, NO_RENEGOTIATION :: u64(1 << 17), u64(1 << 30)
-@(private) RELEASE_BUFFERS :: 0x10
+@(private) MODE, NOT_THIS_MODE, SESSION_CACHE, SERVERNAME_CALLBACK, MIN_VERSION, VERSION_12, VERSION_13 :: 33, 78, 44, 53, 123, 0x0303, 0x0304
+@(private) NO_COMPRESSION, NO_RENEGOTIATION, NO_TICKET :: u64(1 << 17), u64(1 << 30), u64(1 << 14)
+@(private) RELEASE_BUFFERS, READS_ON :: 0x10, 0x04
 @(private) WANT_READ, ZERO_RETURN :: 2, 6
 @(private) OK, FATAL, NO_ACK :: 0, 2, 3
 @(private) READS, RETRY :: 0x01, 0x08
@@ -78,7 +84,7 @@ server :: proc(config: tls.Config) -> (side: ^tls.Side, err: tls.Error) {
 	if ours == nil { return nil, .No_Library }
 	s, bad := new(Side)
 	if bad != nil { return nil, .No_Memory }
-	s.side = {begin = begin, end = end, accept = accept, step = step, seal = seal, close = close, destroy = destroy, renew = renew, free = free_side}
+	s.side = {begin = begin, end = end, accept = accept, look = look, step = step, seal = seal, close = close, destroy = destroy, renew = renew, free = free_side}
 	s.memory, s.sets.away = context.allocator, let_go
 	chance: [32]u8
 	if lib.RAND_bytes(&chance, 32) != 1 { free(s); return nil, .No_Library }
@@ -106,27 +112,34 @@ renew :: proc(side: ^tls.Side, certificates: []tls.Certificate) -> tls.Error {
 	set := new(Set)
 	if set == nil { return .No_Memory }
 	set.memory = s.memory
-	err := set_make(set, certificates, s.wheel.ratchet.seconds)
+	all, chance: [32]u8
+	digest(certificates, &all)
+	err := set_make(set, certificates, &s.wheel, &all)
+	if err == .None && lib.RAND_bytes(&chance, 32) != 1 { err = .No_Memory }
 	lib.ERR_clear_error()
 	if err != .None { let_go(set); return err }
+	tls.wheel_is_for(&s.wheel, &all, &chance)
 	tls.put(&s.sets, set)
 	return .None
 }
 
 @(private)
-set_make :: proc(set: ^Set, certificates: []tls.Certificate, seconds: i64) -> tls.Error {
+set_make :: proc(set: ^Set, certificates: []tls.Certificate, wheel: ^tls.Wheel, all: ^[32]u8) -> tls.Error {
 	set.papers = make([]Paper, len(certificates))
 	set.ctx = lib.SSL_CTX_new(lib.TLS_server_method())
 	if set.papers == nil || set.ctx == nil { return .No_Memory }
 	lib.SSL_CTX_ctrl(set.ctx, MIN_VERSION, VERSION_12, nil)
 	lib.SSL_CTX_ctrl(set.ctx, MODE, RELEASE_BUFFERS, nil)
+	lib.SSL_CTX_ctrl(set.ctx, NOT_THIS_MODE, READS_ON, nil)   // or it does not come back before there is a text, however many new keys come first
 	lib.SSL_CTX_ctrl(set.ctx, SESSION_CACHE, 0, nil)          // the tickets have everything, and a cache has a lock
-	lib.SSL_CTX_set_options(set.ctx, NO_COMPRESSION | NO_RENEGOTIATION)
-	lib.SSL_CTX_set_timeout(set.ctx, c.long(seconds))
+	lib.SSL_CTX_set_options(set.ctx, NO_COMPRESSION | NO_RENEGOTIATION | (NO_TICKET if !wheel.on else 0))
+	if wheel.on { lib.SSL_CTX_set_timeout(set.ctx, c.long(wheel.ratchet.seconds)) } else { lib.SSL_CTX_set_num_tickets(set.ctx, 0) }
 	lib.SSL_CTX_set_alpn_select_cb(set.ctx, protocol_for, nil)
 	lib.SSL_CTX_set_cert_cb(set.ctx, certificates_for, nil)
 	lib.SSL_CTX_callback_ctrl(set.ctx, SERVERNAME_CALLBACK, rawptr(name_is_known))
 	if lib.SSL_CTX_set_cipher_list(set.ctx, CIPHERS) != 1 || lib.SSL_CTX_set_tlsext_ticket_key_evp_cb(set.ctx, ticket_key) != 1 { return .No_Memory }
+	// A ticket is good for the certificates under which it was given.
+	if lib.SSL_CTX_set_session_ticket_cb(set.ctx, ticket_goes, ticket_comes, nil) != 1 || lib.SSL_CTX_set_session_id_context(set.ctx, all, 32) != 1 { return .No_Memory }
 	// OpenSSL has its own mind about which certificate is good enough. It is better to know that now than from the first client.
 	trial := lib.SSL_new(set.ctx)
 	if trial == nil { return .No_Memory }
@@ -223,13 +236,20 @@ end :: proc(side: ^tls.Side, here: rawptr) {
 }
 
 @(private)
-accept :: proc(side: ^tls.Side, here: rawptr, memory: runtime.Allocator, now: i64) -> ^tls.Session {
+look :: proc(side: ^tls.Side, here: rawptr, now: i64) {
 	s, h := (^Side)(side), (^Here)(here)
-	tls.newest(&s.sets, &h.set)
+	// With other certificates come other keys, also in the middle of a period.
+	if tls.newest(&s.sets, &h.set) { h.ratchet.seconds = 0 }
 	tls.wheel_turn(&s.wheel, &h.ratchet, now)
+}
+
+@(private)
+accept :: proc(side: ^tls.Side, here: rawptr, memory: runtime.Allocator, now: i64) -> ^tls.Session {
+	look(side, here, now)
+	h := (^Here)(here)
 	x, err := new(Conn, memory)
 	if err != nil || x == nil { return nil }
-	x.side, x.here, x.memory = side, h, memory
+	x.side, x.here, x.memory, x.now = side, h, memory, now
 	x.ssl, x.turn = lib.SSL_new(h.set.mine.ctx), h.set.turn
 	b := lib.BIO_new(ours) if x.ssl != nil else nil
 	if b == nil || lib.SSL_set_ex_data(x.ssl, 0, x) != 1 {
@@ -266,33 +286,63 @@ step :: proc(session: ^tls.Session, data: []u8) -> (used: int, event: tls.Event,
 	return
 }
 
-// ask lets OpenSSL go on for as long as it has something to read.
+// ask lets OpenSSL go on until there is a text, or something else to say.
 @(private)
 ask :: proc(x: ^Conn) -> (event: tls.Event, text: []u8) {
 	// Somebody else on this thread may use OpenSSL too and leave an error behind, which would count as ours.
 	lib.ERR_clear_error()
-	n: c.int
-	if x.open {
-		n = lib.SSL_read(x.ssl, &x.here.text, TEXT)
-		if n > 0 { x.partial = false; return .Data, x.here.text[:n] }
-	} else {
-		n = lib.SSL_do_handshake(x.ssl)
-		if n == 1 {
-			name: [^]u8
-			size: c.uint
-			lib.SSL_get0_alpn_selected(x.ssl, &name, &size)
-			for p in x.here.protocols { if p == string(name[:size]) { x.protocol = p } }
-			x.open, x.partial = true, false
-			return .Next, nil
+	some, again := len(x.come) > 0, false
+	for {
+		came := x.come
+		n: c.int
+		if x.open {
+			n = lib.SSL_read(x.ssl, &x.here.text, TEXT)
+			follow(x, came[:len(came) - len(x.come)])
+			if n > 0 { x.idle = 0; return .Data, x.here.text[:n] }
+		} else {
+			n = lib.SSL_do_handshake(x.ssl)
+			if n == 1 {
+				name: [^]u8
+				size: c.uint
+				lib.SSL_get0_alpn_selected(x.ssl, &name, &size)
+				for p in x.here.protocols { if p == string(name[:size]) { x.protocol = p } }
+				x.open = true
+				return .Next, nil
+			}
 		}
+		why := lib.SSL_get_error(x.ssl, n)
+		if why == ZERO_RETURN { x.deaf, x.partial = true, false; return .Closed, nil }
+		if why != WANT_READ || x.broken { break }
+		if x.idle > MOST_IDLE { close(x); break }
+		if len(x.come) == 0 && (x.partial || !x.open || !some) { return .More, nil }
+		// It stops behind each record in which there is nothing for the server, and what it has to answer to that comes when it is asked again.
+		if len(x.come) == 0 && len(came) > 0 { continue }
+		// This time it has only answered. When it takes nothing the next time either, it never will.
+		if len(x.come) > 0 && len(x.come) == len(came) { if again { break }; again = true; continue }
+		return .Next if len(x.come) > 0 else .More, nil
 	}
-	why := lib.SSL_get_error(x.ssl, n)
-	if why == WANT_READ && !x.broken { x.partial = lib.SSL_has_pending(x.ssl) == 1; return .More, nil }
-	x.deaf, x.partial = true, false
-	if why == ZERO_RETURN { return .Closed, nil }
-	x.silent = true
+	x.deaf, x.partial, x.silent = true, false, true
 	lib.ERR_clear_error()
 	return .Failed, nil
+}
+
+// follow goes along with what OpenSSL has taken. It counts the records, and knows whether one is still to be completed. OpenSSL can be asked for that
+// too, but it says no when only the five bytes in front of one are there, and yes when it still has to answer something.
+@(private)
+follow :: proc(x: ^Conn, data: []u8) {
+	for rest := data; len(rest) > 0; {
+		n := 1
+		if x.front < FRONT {
+			x.front += 1
+			if x.front > FRONT - 2 { x.missing = x.missing << 8 | int(rest[0]) }        // the last two say how long it is
+		} else {
+			n = min(len(rest), x.missing)
+			x.missing -= n
+		}
+		if x.front == FRONT && x.missing == 0 { x.front = 0; x.idle += 1 }
+		rest = rest[n:]
+	}
+	x.partial = x.front > 0
 }
 
 @(private)

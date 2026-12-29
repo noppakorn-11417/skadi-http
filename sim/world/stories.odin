@@ -9,7 +9,7 @@ import io "../../io"
 // Each is told four times: with the pretended io_uring and with the pretended epoll, and each of them once with a kernel that says
 // everything at once, and once with one that does or says a single thing for each call. That one also puts what comes into the same buffer,
 // one behind the other.
-TALES   :: 56
+TALES   :: 66
 STORIES :: 4 * TALES
 
 small_story :: proc(w: ^World, number: int) {
@@ -227,12 +227,63 @@ small_story :: proc(w: ^World, number: int) {
 		k.eats, k.chews, k.window = 4, 1000, 30
 		w.f.send_buffer = 30
 		speak_tls(w)
+	case 56: // it asks for new keys again and again, gets them at once, and takes none of them
+		k := say(w, 0, {echo, echo, echo})
+		k.ahead, k.keen = 3, 20
+		k.stuck_at, k.window = 450, 40
+		w.f.send_buffer, w.f.receive_buffer = 64, 64
+		speak_tls(w)
+		w.tls.at_once = true
+	case 57: // two of three leave the second door at the same moment, somebody comes in at the first one, and another one still waits at the second
+		for _ in 0 ..< 3 { say(w, 0, {now}).door = 1 }
+		for stays, i in ([3]i64{8000, 30_000, 8000}) { w.clients[i].stays = stays }
+		say(w, 5000, {now}).door = 1
+		// The descriptors are closed by then, and the thread that did it has not looked yet whether somebody waits.
+		say(w, 8325, {now}).stays = 8000
+		w.f.threads, w.f.doors, w.f.descriptors, w.f.behind = 2, 2, 3, 1
+	case 58: // the third one comes with the ticket of the second one, and that one came with the ticket of the first one, who has seen a certificate long ago
+		say(w, 0, {now}); say(w, 14_000, {now}); say(w, 30_000, {now})
+		speak_tls(w, seconds = 20, longest = 24)
+	case 59: // there is another certificate for this name when the second one comes back
+		say(w, 0, {now}); say(w, 5000, {now})
+		speak_tls(w, {1, -1})
+		plan(w, 4000, .Renew, 0, 1)
+	case 60: // the certificate for this name stays, another one changes, and the server makes its own keys
+		say(w, 0, {now}); say(w, 5000, {now})
+		speak_tls(w, {1, -1}, keys = .Own)
+		for &c in w.clients { c.name = "nobody.test" }
+		plan(w, 4000, .Renew, 0, 3)
+	case 61: // nobody comes for a minute after there are new certificates
+		say(w, 0, {now})
+		w.f.threads, w.f.minutes = 2, 2
+		speak_tls(w, seconds = 20)
+		plan(w, 4000, .Renew, 0, 2)
+	case 62: // one says another hello the second time, and the other one says something in the middle of a message
+		say(w, 0, {now}).attack = .Other_Hello
+		say(w, 100, {now, now}).attack = .In_Between
+		speak_tls(w, shares = 0)
+	case 63: // the answers to new keys are in the way of a request that is whole, for longer than one may take. Behind it is the first half of the next one
+		k := say(w, 0, {echo, now})
+		k.ahead, k.keen = 2, 1
+		k.pace, k.gap, k.window, k.chews = 460, 8000, 500, 9000
+		w.f.send_buffer, w.config.out_max = 200, 40
+		speak_tls(w)
+		w.tls.at_once = true
+	case 64: // somebody waits long for an answer, and breaks the rules meanwhile
+		k := say(w, 0, {wait, now}, takes = 15_000)
+		k.ahead, k.attack, k.attack_want = 2, .Flip, 1
+		speak_tls(w)
+	case 65: // as 21, and the kernel never says by itself that a client is gone
+		k := say(w, 0, {.Broken, now})
+		k.ahead, k.pace, k.gap = 2, k.wants[0].end, 2
+		k.breaks_at = k.wants[0].end + 1
+		if !w.f.by_ready { w.f.deaf = 100 }
 	}
 }
 
 @(private)
-speak_tls :: proc(w: ^World, sets := [MOST_DOORS]int{0, -1}, shares := 1, seconds: i64 = 1000, most_records := 0) {
-	begin_tls(w, 7, sets, true, seconds, most_records)
+speak_tls :: proc(w: ^World, sets := [MOST_DOORS]int{0, -1}, shares := 1, seconds: i64 = 1000, longest: i64 = 0, most_records := 0, keys := Keys.Same) {
+	begin_tls(w, 7, sets, keys, seconds, longest, most_records)
 	w.f.wall = 1
 	for &c, i in w.clients { if c.name = "a.test"; w.tls.sides[c.door] != nil { speak_as(w, i, 0, shares, 0, 0) } }
 }

@@ -5,6 +5,7 @@ package skadi_ready
 @(require) import "core:fmt"
 @(require) import "core:sys/linux"
 @(require) import "core:sys/posix"
+@(require) import io "../io"
 
 when !PRETENDED {
 
@@ -69,6 +70,9 @@ when !PRETENDED {
 	// A look at everything that is there, without a copy: the kernel only counts. It also says when the client is gone.
 	@(private) sys_unread :: proc(fd: i32) -> int {
 		n, e := linux.recv(raw(fd), transmute([]u8)runtime.Raw_Slice{nil, 0x7fffffff}, {.PEEK, .TRUNC, .DONTWAIT})
+		// As long as something lies there, the kernel says how much that is, and not that nobody is behind it any more. The error waits.
+		gone: i32
+		if n > 0 { if _, bad := linux.getsockopt(raw(fd), linux.SOL_SOCKET, .ERROR, &gone); bad == nil && io.is_the_end(gone) { return io.RESET } }
 		return n if e == nil else 0 if e == .EAGAIN else -int(e)
 	}
 	@(private) sys_untaken :: proc(fd: i32) -> int { n: i32; r := int(linux.ioctl(raw(fd), 0x5411, uintptr(&n))); return int(n) if r == 0 else r }

@@ -7,6 +7,7 @@ ON :: #config(SKADI_WATCHED, false)
 when ON {
 	secret: proc "contextless" (b: []u8, what: string)
 	public: proc "contextless" (b: []u8, marked: bool)
+	burn:   proc "contextless" (below: rawptr, n: int) -> (leave_it: bool)
 }
 
 // told says that this is a secret.
@@ -20,3 +21,6 @@ known :: #force_inline proc "contextless" (b: []u8, marked := true) { when ON { 
 is_right :: #force_inline proc "contextless" (ok: bool, marked := true) -> bool {
 	when ON { ok := ok; known(([^]u8)(&ok)[:1], marked); return ok } else { return ok }
 }
+
+// leaves_it says that the stack should stay as it is this time, because somebody wants to know how deep it was used.
+leaves_it :: #force_inline proc "contextless" (below: rawptr, n: int) -> bool { when ON { return burn != nil && burn(below, n) } else { return false } }

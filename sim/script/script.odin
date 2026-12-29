@@ -72,7 +72,7 @@ ALL := []Script {
 	{name = "shutdown and close at once",    steps = {Ask{kind = .Shutdown, name = 1}, Ask{kind = .Close, name = 1}, Quiet{}, Read{}}, times = 500},
 	{name = "how much is unread",            steps = {Buffers{4}, Write{5}, Quiet{}, UNREAD, Quiet{}, RECV, Quiet{}, Ask{kind = .Unread, name = 2}, Quiet{}}},
 	{name = "unread, and the end behind it", steps = {Write{5}, End{}, Quiet{}, UNREAD, Quiet{}}},
-	{name = "unread after a reset",          steps = {Write{5}, Break{}, Quiet{}, UNREAD, Quiet{}}},
+	{name = "unread after a reset",          steps = {Write{5}, Break{}, Quiet{}, UNREAD, Quiet{}, Ask{kind = .Unread, name = 2}, Quiet{}}},
 	{name = "unread while it comes",         steps = {Buffers{1}, RECV, Quiet{}, Write{150}, UNREAD, Quiet{}}, times = 500},
 	{name = "armed and unread at once",      steps = {Buffers{4}, Write{150}, Quiet{}, RECV, UNREAD, Quiet{}}},
 	{name = "unread after a reset, no data",  steps = {Break{}, Quiet{}, UNREAD, Quiet{}, Ask{kind = .Unread, name = 2}, Quiet{}}},

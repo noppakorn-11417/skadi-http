@@ -39,7 +39,6 @@ Client_Side :: struct {
 	lies:        bool,             // for judges: its proof is wrong
 	no_session:  bool,             // for judges: its hello was sent without one
 	which:       int,              // for judges: the ticket stands behind others
-	once:        bool,             // for judges: the second hello says nothing about early data
 }
 
 // connect begins a connection on the side of the client. A ticket in `wallet` is used, and new ones go there.
@@ -374,12 +373,11 @@ prove :: proc(c: ^Conn, hello, dst: []u8) {
 }
 
 // forge makes a ticket as a server would that has these keys, for the secret of the ticket in this wallet.
-forge :: proc(keys: [2][32]u8, period, seconds, now: i64, random: crypt.Random, t: ^Ticket) {
-	r := tls.Ratchet{period, seconds, keys, out_of}
+forge :: proc(keys: [2][32]u8, period, seconds, now, shown: i64, mark: Mark, random: crypt.Random, t: ^Ticket) {
+	r := tls.Ratchet{period = period, seconds = seconds, keys = keys, out_of = out_of}
 	cfg := Config{ratchet = &r, random = random}
-	c := Conn{config = &cfg, suite = t.suite}
 	b: [MOST_TICKET]u8
-	t.size = ticket_seal(&c, t.secret[:crypt.hash_size(t.suite)], now, &b)
+	t.size = ticket_seal(&cfg, &Kept{t.suite, now, shown, mark, t.secret}, &b)
 	copy(t.text[:], b[:t.size])
 }
 

@@ -9,13 +9,14 @@ Handshake :: struct {
 	secret:   [crypt.MOST_HASH]u8,         // from which the next ones come. At the end it is the master secret
 	rx, tx:   [crypt.MOST_HASH]u8,         // for the data
 	proof:    [crypt.MOST_HASH]u8,         // what the Finished of the other side has to say
+	stays:    [32]u8,                      // a digest of what may not change when a client says hello again
 	early:    int,                         // so much data may come that was sent before we could say no
-	now:      i64,                         // seconds. For tickets
+	now:      i64,                         // seconds. For tickets, as the next two
+	shown:    i64,                         // when this client has last seen a certificate, and which one that was
+	mark:     Mark,
 	begun:    bool,                        // the hash is chosen
 	ccs:      bool,
-	named:    bool,                        // the client has said for whom it wants a certificate, and we have it
 	dhe:      bool,                        // the client can come back with a ticket
-	chosen:   ^Certificate,
 	mine:     ^Client_Side,
 }
 

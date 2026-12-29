@@ -26,6 +26,7 @@ Bug :: enum {
 	Sent_Away_And_Counted,            // a connection that was closed at once counts for ever
 	Counted_Out_Too_Early,            // it is being closed and still has its place, and the next one is sent there
 	Others_Make_No_Room,              // no descriptor was free, then another member closes one, and the first one waits for its pause to end
+	One_Door_For_All,                 // somebody has come in at one door, and nobody thinks of the other one, which still waits for a descriptor
 	Held_And_Ended,                   // somebody still needs this thread
 	Held_For_Ever,
 	Answer_In_The_Middle,             // a handler answers somebody else, and the server is not done with its own
@@ -206,6 +207,8 @@ wake :: proc(data: rawptr) {
 		if planted(c, .Clock_Stands_Still) { m.again = NEVER }
 		h1.date(m.date[:], m.core.clock)
 		m.core.date = string(m.date[:])
+		// Nobody sleeps longer than a minute, see `LONGEST` of ../loop, so nothing that is old stays for longer than that.
+		core.look(&m.core)
 	}
 	if !m.core.stopping && intrinsics.atomic_load_explicit(&c.stopping, .Seq_Cst) {
 		m.stopped_at = now
@@ -269,7 +272,9 @@ come_in :: proc(m: ^Member, done: []io.Completion) {
 		if !door.is_for_a_door(x.user) { continue }
 		d := &m.doors[door.door_of(x.user)]
 		fd := door.heard(d, m.loop.now, x)
-		if full := d.refused > 0; full != m.crew.full { intrinsics.atomic_store_explicit(&m.crew.full, full, .Relaxed) }
+		full := d.refused > 0
+		if !full && m.crew.full && !planted(m.crew, .One_Door_For_All) { for other in m.doors { full ||= other.refused > 0 } }
+		if full != m.crew.full { intrinsics.atomic_store_explicit(&m.crew.full, full, .Relaxed) }
 		if fd >= 0 { place(m, {fd, i32(d.number)}) }
 	}
 }

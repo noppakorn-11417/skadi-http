@@ -136,6 +136,8 @@ ask :: proc(r: ^Ring, op: io.Op) {
 		append(&r.extra, io.Completion{user = op.user, res = -i32(e)})
 		return
 	}
+	// As long as something lies there unread, the kernel says how much that is, and not that nobody is behind it any more.
+	if op.kind == .Unread && is_gone(op.fd) { append(&r.extra, io.Completion{user = op.user, res = io.RESET}); return }
 	s := entry(r)
 	s.fd, s.user_data = op.fd, transmute(u64)op.user
 	switch op.kind {
@@ -195,6 +197,10 @@ take :: proc(r: ^Ring, out: []io.Completion, at_most: i64) -> (done: []io.Comple
 	uring.cq_advance(&r.ring, u32(n))
 	return out[:got], n < ready || len(r.extra) > 0
 }
+
+// is_gone asks for the error that the socket would tell next. The kernel forgets it with this.
+@(private)
+is_gone :: proc(fd: i32) -> bool { e: i32; _, err := linux.getsockopt(linux.Fd(fd), linux.SOL_SOCKET, .ERROR, &e); return err == nil && io.is_the_end(e) }
 
 // is_ready asks whether something can be read, or written, at this moment.
 is_ready :: proc(fd: i32, out: bool) -> bool {

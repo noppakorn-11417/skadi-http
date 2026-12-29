@@ -100,7 +100,13 @@ when !PRETENDED {
 	@(private) sys_unread :: proc(fd: i32) -> int {
 		n: c.int
 		if ioctl(fd, 0x4004667f, &n) != 0 { return said(-1) }
-		if n > 0 { return int(n) }
+		// As long as something lies there, the kernel says how much that is, and not that nobody is behind it any more. The error waits.
+		gone: c.int
+		size := posix.socklen_t(size_of(gone))
+		if n > 0 {
+			if posix.getsockopt(raw(fd), posix.SOL_SOCKET, .ERROR, &gone, &size) == .OK { #partial switch posix.Errno(gone) { case .ECONNRESET, .EPIPE, .ETIMEDOUT: return io.RESET } }
+			return int(n)
+		}
 		// Nothing is there. Is anybody?
 		byte: [1]u8
 		got := sys_peek(fd, byte[:])

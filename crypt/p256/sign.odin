@@ -45,9 +45,9 @@ scalar_inverse :: proc "contextless" (s: ^secec.Scalar_p256r1) {
 	crypto.zero_explicit(&powers, size_of(powers))
 }
 
-// sign makes the two numbers of a signature of a hash of 32 bytes. The secret number comes out of 48 random bytes, brought below n, as FIPS 186-5
-// A.3.1 says. It says false when they cannot be used, which happens once in 2^256 times. Nobody else may ever see them: whoever has them and the
-// signature has the key.
+// sign makes the two numbers of a signature of a hash of 32 bytes. The secret number is what is left of 48 random bytes after a division by n, and with so
+// many more bits than n has all numbers are equally likely. FIPS 186-5 A.3.1 divides by n - 1 and adds one, so that it is never zero. Here it says false
+// then, which happens once in 2^256 times. Nobody else may ever see these bytes: whoever has them and the signature has the key.
 @(require_results)
 sign :: proc "contextless" (key: ^secec.Scalar_p256r1, digest: []u8, raw: ^[48]u8, out: ^[64]u8) -> bool {
 	e, k, r, s: secec.Scalar_p256r1 = ---, ---, ---, ---

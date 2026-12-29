@@ -8,7 +8,8 @@ Kind :: enum u8 {
 	Accept,     // connections: a completion for each, until one comes without More
 	Recv,       // what a client sends, each time in the next free buffer, until a completion comes without More
 	Send,       // as many of the bytes as there is room for. They have to stay where they are until the completion
-	Unread,     // how many bytes have come that nobody has taken. What is taken later is reported later. Or that the client is gone
+	Unread,     // how many bytes have come that nobody has taken. What is taken later is reported later. Or that the client is gone,
+	            // also when something of it still lies there. This may be said only once
 	Untaken,    // how many bytes have been sent that the client has not taken yet
 	Shutdown,   // nothing more will be sent. With `both` nothing more is received either, and that ends whatever still waits
 	Cancel,     // ends the request `target`, or every request for the descriptor when there is no target. io_uring looks for it in
@@ -65,5 +66,10 @@ ABORTED       :: -103
 RESET         :: -104
 NO_BUFFERS    :: -105
 NOT_CONNECTED :: -107
+TIMED_OUT     :: -110
 ALREADY       :: -114
 CANCELED      :: -125
+
+// is_the_end is for the error that a socket keeps until somebody asks for it. Only these three say that the connection is over. Linux keeps other
+// things in the same place, such as a router that did not know the way for a moment, and after those it goes on.
+is_the_end :: proc(e: i32) -> bool { return e == -RESET || e == -PIPE || e == -TIMED_OUT }

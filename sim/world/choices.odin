@@ -39,7 +39,7 @@ pick :: proc(c: ^Choices, n: int) -> int {
 
 // chance is yes in so many of a hundred cases.
 chance :: proc(c: ^Choices, percent: int) -> bool {
-	if percent <= 0 { return false }
+	if percent <= 0 || percent >= 100 { return percent > 0 }
 	if c.small { return pick(c, 2) == 1 }
 	return pick(c, 100) >= 100 - percent
 }

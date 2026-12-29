@@ -5,8 +5,9 @@ import "core:crypto"
 import "core:simd"
 
 // A key agreement with P-256: any point times a secret number. Five bits at a time, with digits from -16 to 16, so that a table of 16 multiples is
-// enough. The point has the order n, and every step is below n, so no addition ever meets the two cases in which its formula fails. The only thing
-// that has to be known is whether there is anything yet to add to.
+// enough. The point has the order n, and until the last step everything is below n, so no addition meets the two cases in which its formula fails. The
+// last one can begin at n + 15, and would meet them for the numbers n and n + 30, which are no keys. The only thing that has to be known is whether
+// there is anything yet to add to.
 
 @(private) CURVE_B :: Fe{0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7}
 

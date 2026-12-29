@@ -18,6 +18,19 @@ number :: proc(r: ^Reader, n: int) -> (v: int) {
 @(private)
 list :: proc(r: ^Reader, n: int) -> []u8 { return take(r, number(r, n)) }
 
+// entries goes through a list of lists. Each has some bytes before it, `n` bytes that say how long it is, and some bytes behind it. It gives how many there
+// are, or -1 when one is not whole or has less in it than the least.
+@(private)
+entries :: proc(b: []u8, before, n, least, behind: int) -> (count: int) {
+	for r := (Reader{b = b}); len(r.b) > 0; count += 1 {
+		take(&r, before)
+		if size := len(list(&r, n)); size < least { return -1 }
+		take(&r, behind)
+		if r.bad { return -1 }
+	}
+	return
+}
+
 // all_of is a list that has to be the whole text.
 @(private)
 all_of :: proc(b: []u8, n: int) -> (l: []u8, ok: bool) {

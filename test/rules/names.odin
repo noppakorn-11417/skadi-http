@@ -18,7 +18,7 @@ NAMED := []Rule {
 	{"RFC 6066", "a name in capitals", .None, false, proc(p: ^Pair) { for_name(p, "LONG.Test", 'L') }},
 	{"RFC 6066", "a certificate of 20,000 bytes", .None, false, proc(p: ^Pair) { for_name(p, "long.test", 'L') }},
 	{"RFC 6066", "nobody has this name, so it gets the first one", .None, false, proc(p: ^Pair) { for_name(p, "nobody.test", 'A') }},
-	{"RFC 6066", "no name", .None, false, proc(p: ^Pair) { for_name(p, "", 'A') }},
+	{"RFC 6066", "no name", .None, false, proc(p: ^Pair) { p.name = ""; for_name(p, "", 'A') }},
 	{"RFC 6066", "a name that begins like ours", .None, false, proc(p: ^Pair) { for_name(p, "long.tes", 'A') }},
 	{"RFC 6066", "a name with a sign that is a capital letter but for one bit", .None, false, proc(p: ^Pair) { for_name(p, "long\x0etest", 'A') }},
 	{"RFC 6125", "a star", .None, false, proc(p: ^Pair) { for_name(p, "x.star.test", 'S') }},
@@ -34,11 +34,11 @@ NAMED := []Rule {
 	{"4.4.2.2", "the client does not trust it", .Bad_Certificate, false, proc(p: ^Pair) { begin(p, "bad.test") }},
 
 	// The keys of tickets
-	{"4.6.1", "a ticket that somebody has sealed with zeros, for the time before we began", .None, false, proc(p: ^Pair) { first(p, 1); tls.forge({}, p.ratchet.period - 1, 3600, p.ratchet.period * 3600 - 1, p.mine.random, &p.wallet); begin(p) }},
-	{"4.6.1", "the same for now", .None, false, proc(p: ^Pair) { first(p, 1); tls.forge({}, p.ratchet.period, 3600, p.now, p.mine.random, &p.wallet); begin(p) }},
-	{"4.6.1", "one with the right keys, to see that this is how it is done", .None, true, proc(p: ^Pair) { first(p, 1); tls.forge(p.ratchet.keys, p.ratchet.period, 3600, p.now, p.mine.random, &p.wallet); begin(p) }},
-	{"4.6.1", "one with the key of today, for the time after the next", .None, false, proc(p: ^Pair) { first(p, 1); k := p.ratchet.keys; n := p.ratchet.period; p.now += 3600; opened(p); _ = works(p); tls.forge(k, n + 1, 3600, p.now, p.mine.random, &p.wallet); begin(p) }},
-	{"4.6.1", "a ticket from the future", .None, false, proc(p: ^Pair) { first(p, 1); tls.forge(p.ratchet.keys, p.ratchet.period + 1, 3600, p.now, p.mine.random, &p.wallet); begin(p) }},
+	{"4.6.1", "a ticket that somebody has sealed with zeros, for the time before we began", .None, false, proc(p: ^Pair) { first(p, 1); tls.forge({}, p.ratchet.period - 1, 3600, p.ratchet.period * 3600 - 1, p.now, certificates[0].mark, p.mine.random, &p.wallet); begin(p) }},
+	{"4.6.1", "the same for now", .None, false, proc(p: ^Pair) { first(p, 1); tls.forge({}, p.ratchet.period, 3600, p.now, p.now, certificates[0].mark, p.mine.random, &p.wallet); begin(p) }},
+	{"4.6.1", "one with the right keys, to see that this is how it is done", .None, true, proc(p: ^Pair) { first(p, 1); tls.forge(p.ratchet.keys, p.ratchet.period, 3600, p.now, p.now, certificates[0].mark, p.mine.random, &p.wallet); begin(p) }},
+	{"4.6.1", "one with the key of today, for the time after the next", .None, false, proc(p: ^Pair) { first(p, 1); k := p.ratchet.keys; n := p.ratchet.period; p.now += 3600; opened(p); _ = works(p); tls.forge(k, n + 1, 3600, p.now, p.now, certificates[0].mark, p.mine.random, &p.wallet); begin(p) }},
+	{"4.6.1", "a ticket from the future", .None, false, proc(p: ^Pair) { first(p, 1); tls.forge(p.ratchet.keys, p.ratchet.period + 1, 3600, p.now, p.now, certificates[0].mark, p.mine.random, &p.wallet); begin(p) }},
 	{"4.6.1", "the beginning of a ticket of ours", .None, false, proc(p: ^Pair) { first(p); p.wallet.size = 20; begin(p) }},
 	{"4.6.1", "a ticket of ours with something behind it", .None, false, proc(p: ^Pair) { first(p); p.wallet.size = 400; begin(p) }},
 }

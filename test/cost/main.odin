@@ -23,6 +23,7 @@ when ODIN_OS == .Darwin {
 } else { be_important :: proc() {} }
 
 NOW :: 1_800_000_000
+@(rodata) SPOKEN := []string{"http/1.1"}
 data: [100_000]u8
 
 One :: struct { side: ^tls.Side, here: rawptr, wallet: tls13.Ticket, s: ^tls.Session, c: ^tls13.Conn }
@@ -62,39 +63,51 @@ over :: proc(o: ^One) { o.side.destroy(o.s); tls13.destroy(o.c); free(o.c); o.s,
 // quick is the time that a tenth of them do not reach. What takes longer has been disturbed by something else.
 quick :: proc(list: []f64) -> f64 { slice.sort(list); return list[len(list) / 10] }
 
-main :: proc() {
-	be_important()
-	paper := papers.make_one(.P256, {"localhost"})
-	both: [2]One
-	many := 1
+// pair is our side and the one of OpenSSL, with a certificate of this kind, and how many of them there are.
+pair :: proc(kind: papers.Kind) -> (both: [2]One, many: int) {
+	paper := papers.make_one(kind, {"localhost"})
 	err: tls.Error
 	both[0].side, err = tls13.server({certificates = {paper}})
 	assert(err == .None)
+	many = 1
 	if both[1].side, err = openssl.server({certificates = {paper}}); err == .None { many = 2 } else { fmt.println("OpenSSL:", err) }
-	for &o in both[:many] { ok: bool; o.here, ok = o.side.begin(o.side, {"http/1.1"}, context.allocator); assert(ok) }
+	for &o in both[:many] { ok: bool; o.here, ok = o.side.begin(o.side, SPOKEN, context.allocator); assert(ok) }
+	return
+}
+
+// shake makes a thousand connections with each, in turns.
+shake :: proc(both: []One, client: ^tls13.Config, ticket: bool) -> (x: [2]f64) {
+	N :: 1000
+	took: [2][N]f64
+	there := [2]bool{true, true}
+	for i in 0 ..< N + 20 { for &o, k in both { if !there[k] { continue }
+		d, ok := handshake(&o, client, ticket)
+		there[k] = ok
+		if i >= 20 { took[k][i - 20] = time.duration_microseconds(d) }
+		over(&o)
+	} }
+	for &o, k in both { if there[k] { x[k] = quick(took[k][:]) }; o.wallet = {} }
+	return
+}
+
+main :: proc() {
+	be_important()
 	line :: proc(what: string, x: [2]f64, unit: string) {
 		if x[1] > 0 { fmt.printfln("%-44s %8.1f %8.1f %s %8.2f", what, x[0], x[1], unit, x[0] / x[1]) } else { fmt.printfln("%-44s %8.1f        - %s", what, x[0], unit) }
 	}
 	fmt.printfln("%-44s %8s %8s %5s", "the server's part of a handshake", "ours", "OpenSSL", "ratio")
 	client: tls13.Config
 	tls13.config_default(&client)
-	client.trust, client.protocols = proc(name: string, certificate: []u8) -> bool { return true }, {"http/1.1"}
+	client.trust, client.protocols = proc(name: string, certificate: []u8) -> bool { return true }, SPOKEN
+	both, many := pair(.P256)
 	for ticket in ([]bool{false, true}) { for group in ([]crypt.Group{.X25519, .P256, .X25519MLKEM768}) {
 		client.groups = {group}
-		N :: 1000
-		took: [2][N]f64
-		x: [2]f64
-		there := [2]bool{true, many == 2}
-		for i in 0 ..< N + 20 { for &o, k in both { if !there[k] { continue }
-			d, ok := handshake(&o, &client, ticket)
-			there[k] = ok
-			if i >= 20 { took[k][i - 20] = time.duration_microseconds(d) }
-			over(&o)
-		} }
-		for &t, k in took { if there[k] { x[k] = quick(t[:]) } }
-		line(fmt.tprintf("%v%s", group, ", with a ticket" if ticket else ""), x, "us")
-		for &o in both { o.wallet = {} }
+		line(fmt.tprintf("%v%s", group, ", with a ticket" if ticket else ""), shake(both[:many], &client, ticket), "us")
 	} }
+	// All of the above is with a certificate for a key of P-256. The signature of an RSA key comes from Odin's core.
+	client.groups = {.X25519}
+	old, all := pair(.RSA)
+	line("X25519, and a certificate with RSA", shake(old[:all], &client, false), "us")
 
 	fmt.printfln("\n%-44s %8s %8s %5s", "a request of 120 bytes, and its answer", "ours", "OpenSSL", "ratio")
 	answer: [64 << 10]u8

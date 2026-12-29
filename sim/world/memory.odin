@@ -12,7 +12,8 @@ Memory :: struct {
 	blocks:  [dynamic]Block,
 	live:    int,
 	refuse:  int,            // percent
-	refused: int,
+	refused: int,            // so often, and when that was the last time
+	refused_at: i64,
 	broken:  string,
 	c:       ^Choices,
 	data:    rawptr,
@@ -21,12 +22,14 @@ Memory :: struct {
 Block :: struct { at: uintptr, size: int, live: bool }
 
 memory_reset :: proc(m: ^Memory) { sanitizer.address_unpoison(m.room[:min(m.used + 256, len(m.room))]); sanitizer.address_poison(m.room[:min(m.used + 256, len(m.room))]); m.used, m.live, m.refuse, m.refused, m.broken = 0, 0, 0, 0, ""; clear(&m.blocks) }
+// refused_since: whoever came after the last time has nothing to do with it.
+refused_since :: proc(m: ^Memory, at: i64) -> bool { return m.refused > 0 && m.refused_at >= at }
 allocator_of :: proc(m: ^Memory) -> runtime.Allocator { return {memory_proc, m} }
 
 memory_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
 	m := (^Memory)(data)
 	take :: proc(m: ^Memory, size: int) -> ([]u8, runtime.Allocator_Error) {
-		if chance(m.c, m.refuse) { m.refused += 1; return nil, .Out_Of_Memory }
+		if chance(m.c, m.refuse) { m.refused, m.refused_at = m.refused + 1, here.now if here != nil else 0; return nil, .Out_Of_Memory }
 		// Between two pieces lie at least 128 bytes that belong to nobody. AddressSanitizer notices whoever reads there.
 		at := (m.used + 63) &~ 63 + 128
 		if at + size > len(m.room) { m.broken = "a run needs more memory than there is"; return nil, .Out_Of_Memory }

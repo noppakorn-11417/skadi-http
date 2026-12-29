@@ -12,7 +12,8 @@
 // the descriptors, the times, the guest, and what other threads have to tell.
 //
 // So nobody is ever called from inside of something else, and whoever puts something off knows that everybody else in this round comes first.
-// But for `tell` and `ring` everything here belongs to the thread that has made the loop.
+// But for `tell` and `ring` everything here belongs to the thread that has made the loop. For each descriptor one may wait to read and one to write,
+// with `wait_for` or with `watch`. Whoever does something else has a mistake in his program, and it ends there and says so.
 package skadi_loop
 
 import "base:intrinsics"

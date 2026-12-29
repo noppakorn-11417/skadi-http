@@ -11,7 +11,7 @@ together() { local name; for name in "$@"; do step "$name" & done; wait; for nam
 
 compiles() {
   for p in . blocks buf head h1 io due core door ready engine loop crew tls tls13 openssl crypt crypt/[!c]* test/papers; do $ODIN check $p -no-entry-point -vet || return 1; done
-  for target in linux_amd64 linux_arm64 darwin_arm64; do $ODIN check examples/https -vet -target:$target || return 1; done
+  for target in linux_amd64 linux_arm64 darwin_arm64 linux_riscv64; do $ODIN check examples/https -vet -target:$target || return 1; done
   for p in examples/* test/judge test/clients/odin test/cost sim/litmus sim/cost; do $ODIN check $p -vet || return 1; done
   echo "for this system, for Linux and for macOS"
 }

@@ -128,7 +128,6 @@ run :: #force_inline proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, te
 	// What is left, at most eight blocks, together with the block that hides the tag. The length is one block more, and everything is reduced
 	// once when it fits into eight.
 	rest := n - at
-	ensure_contextless(rest <= 128, "too much stands behind what is still somewhere else")
 	left := (rest + 15) / 16
 	b: [8]V = ---
 	#unroll for i in 0 ..< 7 { b[i] = counter(iv, count + u32(i)) }
@@ -171,9 +170,16 @@ run :: #force_inline proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, te
 	return bytes(reduce(s)) ~ mask
 }
 
-// seal works in place. With `from` that is where the text still is, all of it but the end of at most 128 bytes, and it comes to `text` sealed.
+// seal works in place. With `from` that is where the beginning of the text still is, and it comes to `text` sealed. The end of the text stands in `text`
+// already, and may only be so long that at most 128 bytes are left when `from` was taken away in pieces of 128. Both may be the same memory, or
+// `from` begins behind `text`, but not the other way round: what is sealed would be written over what is still to come.
 @(enable_target_feature = FEATURES)
 seal :: proc "contextless" (k: ^Key, nonce: ^[12]u8, more: []u8, text: []u8, tag: ^[16]u8, from: []u8 = nil) {
+	if len(from) > 0 {
+		ensure_contextless(len(from) <= len(text) && len(text) - len(from) &~ 127 <= 128, "too much stands behind what is still somewhere else, or too little")
+		ahead := uintptr(raw_data(text)) - uintptr(raw_data(from))        // a very large number when `text` comes first
+		ensure_contextless(ahead == 0 || ahead >= uintptr(len(from)), "the text would be written over before it is sealed")
+	}
 	tag^ = transmute([16]u8)run(k, nonce, more, text, from, .Seal)
 }
 

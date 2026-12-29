@@ -1,6 +1,7 @@
 package main
 
 import "core:slice"
+import shared "../../tls"
 import tls "../../tls13"
 
 // The rules about coming back with a ticket, and about data that a client sends before it knows our answer.
@@ -9,10 +10,22 @@ import tls "../../tls13"
 first :: proc(p: ^Pair, later: i64 = 10) {
 	opened(p)
 	assert(works(p) && p.wallet.size > 0, "there has to be a ticket")
+	p.came_back = p.server.resumed
 	tls.destroy(p.server); tls.destroy(p.client)
 	clear(&p.wire); clear(&p.heard); clear(&p.answers)
 	p.now += later
 	p.wallet.life = 1 << 40        // the client does not care how old it is
+}
+
+// for_days lets a client come back every hour for so long, each time with the ticket of the time before. It has seen a certificate only at the beginning,
+// and what a ticket says about its life does not matter to it.
+for_days :: proc(p: ^Pair, seconds: i64) {
+	first(p, 0)
+	until := p.now + seconds
+	for p.now < until {
+		first(p, min(until - p.now, 3600))
+		assert(p.came_back, "it has to come back")
+	}
 }
 
 // shown changes what the client says about its tickets, and then proves it again: only the list is strange, not the proof.
@@ -69,6 +82,15 @@ TICKETS := []Rule {
 	{"4.6.1", "a ticket whose key is gone", .None, false, proc(p: ^Pair) { first(p, 9000); begin(p) }},
 	{"4.6.1", "a ticket from another server", .None, false, proc(p: ^Pair) { first(p); seeded(&p.ratchet, p.now, 9, 9); begin(p) }},
 	{"4.6.1", "another thread with the same seed takes it", .None, true, proc(p: ^Pair) { first(p); seeded(&p.ratchet, 1_000_000, 1, 2, 3); begin(p) }},
+	{"4.6.1", "a ticket for a certificate that is not here any more", .None, false, proc(p: ^Pair) { first(p); p.cfg.certificates = certificates[1:]; begin(p) }},
+	{"4.6.1", "a ticket for a name with the same certificate", .None, true, proc(p: ^Pair) { p.name = "two.test"; first(p); begin(p, "three.test") }},
+	{"4.6.1", "a ticket for a name with another certificate", .None, false, proc(p: ^Pair) { first(p); begin(p, "two.test") }},
+	{"4.6.1", "tickets out of tickets, for a week", .None, true, proc(p: ^Pair) { for_days(p, shared.WEEK); begin(p) }},
+	{"4.6.1", "the same, and one second more", .None, false, proc(p: ^Pair) { for_days(p, shared.WEEK); p.now += 1; begin(p) }},
+	{"4.6.1", "a ticket says for how long it is good, and that is no longer than the week", .None, true, proc(p: ^Pair) {
+		opened(p); _ = works(p); assert(p.wallet.life == 3600, "as long as the server says")
+		for_days(p, shared.WEEK - 100); opened(p); _ = works(p); assert(p.server.resumed && p.wallet.life == 100, "until the end of the week"); begin(p)
+	}},
 	{"4.6.1", "a ticket in which somebody has changed a bit", .None, false, proc(p: ^Pair) { first(p); p.wallet.text[40] ~= 1; begin(p) }},
 	{"4.6.1", "a ticket whose period somebody has changed", .None, false, proc(p: ^Pair) { first(p); p.wallet.text[3] ~= 1; begin(p) }},
 	{"4.2.9", "a ticket, and no word about how to use it", .Missing_Extension, false, proc(p: ^Pair) { first(p); shown(p, proc(h: ^Parts, t: []u8) { drop(h, 45) }) }},
@@ -81,6 +103,8 @@ TICKETS := []Rule {
 	{"4.2.11", "more proofs than tickets", .Decode_Error, false, proc(p: ^Pair) { first(p); shown(p, proc(h: ^Parts, t: []u8) { h.extensions[len(h.extensions) - 1] = tickets({stranger(70)}, 2) }, false) }},
 	{"4.2.11", "a ticket without bytes", .Decode_Error, false, proc(p: ^Pair) { first(p); shown(p, proc(h: ^Parts, t: []u8) { h.extensions[len(h.extensions) - 1] = tickets({nil, t}) }, false) }},
 	{"4.2.11", "a proof of 31 bytes", .Decode_Error, false, proc(p: ^Pair) { first(p); shown(p, proc(h: ^Parts, t: []u8) { e := tickets({t}); n := len(e.body); e.body = e.body[:n - 1]; e.body[n - 33] = 31; e.body[n - 34] = 32; h.extensions[len(h.extensions) - 1] = e }, false) }},
+	{"4.2.11", "a list of tickets that is cut, and we would take none of them", .Decode_Error, false, proc(p: ^Pair) { first(p); shown(p, proc(h: ^Parts, t: []u8) { find(h, 45).body = by(1, 0); h.extensions[len(h.extensions) - 1].body = by(0, 40, 0, 30, 1, 2) }, false) }},
+	{"4.2.11", "proofs that are cut, and the server has no tickets", .Decode_Error, false, proc(p: ^Pair) { first(p); p.cfg.ratchet = nil; shown(p, proc(h: ^Parts, t: []u8) { e := tickets({t}); n := len(e.body); e.body = e.body[:n - 1]; e.body[n - 34] = 32; h.extensions[len(h.extensions) - 1] = e }, false) }},
 	{"4.2.11", "a list of tickets that is cut", .Decode_Error, false, proc(p: ^Pair) { first(p); shown(p, proc(h: ^Parts, t: []u8) { h.extensions[len(h.extensions) - 1].body = by(0, 40, 0, 30, 1, 2) }, false) }},
 	{"4.2.11", "somebody else's ticket before ours", .None, true, proc(p: ^Pair) { first(p); shown(p, proc(h: ^Parts, t: []u8) { h.extensions[len(h.extensions) - 1] = tickets({stranger(70), t}) }); p.client.hand.mine.which = 1 }},
 	{"4.2.11", "three of them before ours", .None, true, proc(p: ^Pair) { first(p); shown(p, proc(h: ^Parts, t: []u8) { h.extensions[len(h.extensions) - 1] = tickets({stranger(70), stranger(9), stranger(300), t}) }); p.client.hand.mine.which = 3 }},
@@ -111,7 +135,7 @@ TICKETS := []Rule {
 	// Data that comes too early. We never take it, but a client may have a ticket from somebody who does.
 	{"4.2.10", "data too early", .None, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { append(&h.extensions, Extension{42, nil}) }); early(p, 1000, 5) }},
 	{"4.2.10", "data too early, with a ticket of ours", .None, true, proc(p: ^Pair) { first(p); shown(p, wants_early); early(p, 1000, 5) }},
-	{"4.2.10", "data too early, and we ask for another key", .None, false, proc(p: ^Pair) { p.cfg.groups = ONLY_P256; hello(p, proc(h: ^Parts) { append(&h.extensions, Extension{42, nil}) }); early(p, 1000, 5); p.client.hand.mine.once = true }},
+	{"4.2.10", "data too early, and we ask for another key", .None, false, proc(p: ^Pair) { p.cfg.groups = ONLY_P256; hello(p, proc(h: ^Parts) { append(&h.extensions, Extension{42, nil}) }); early(p, 1000, 5) }},
 	{"4.2.10", "24 KB of it", .None, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { append(&h.extensions, Extension{42, nil}) }); early(p, 1024, 24) }},
 	{"4.2.10", "and one byte more", .Bad_Record_Mac, false, proc(p: ^Pair) { hello(p, proc(h: ^Parts) { append(&h.extensions, Extension{42, nil}) }); early(p, 1024, 24); x: [40]u8; to_server(p, record(23, x[:])) }},
 	{"4.2.10", "data too early, and not a word about it", .Bad_Record_Mac, false, proc(p: ^Pair) { begin(p); send_out(p); early(p, 100, 1) }},

@@ -88,15 +88,18 @@ Bug :: enum {
 	Why_Is_Not_Said,                  // something is wrong, and the client does not hear what
 	Asked_And_Failed,                 // somebody waits for an answer, and by then nobody can be told anything any more
 	Clock_Of_The_Record_Before,       // the time of a request begins with a record that was whole long ago
+	Clock_Of_The_Request_Before,      // or with the request before it, which has waited here for long
 	Goodbye_Left_Out,                 // the client cannot know that nobody has cut the line
 	Goodbye_Too_Early,                // an answer is still to come, and nothing may follow a goodbye
 	Handshake_Without_A_Limit,
 	Handshake_Byte_By_Byte,           // it has one, and whoever takes a byte now and then has none
+	Blamed_For_The_Kernel,            // its time is up, the client has taken all that there is, and our own kernel is slow to take the rest
 	Body_In_Plain,                    // a body that stays goes out from where it lies, and nobody has sealed it
 	Wrong_Door_Answers,               // whoever comes to a door with TLS and has none gets his answer all the same
 	Certificate_Of_The_First_Door,    // each door has its own
 	Session_Kept_To_The_End,          // what a connection had for TLS stays until the last completion has come
 	Sealed_Kept_By_The_Idle,          // nothing is to be done, and the memory for what was sent stays
+	Only_Requests_Are_Paused,         // TLS answers whoever asks for new keys, and nobody looks whether he takes the answers
 }
 
 Request :: h1.Request
@@ -132,7 +135,7 @@ Config :: struct {
 	memo:        int,     // so many fields that come again and again are kept. A power of two, or 0
 	extra_max:   int,     // so many bytes may be around the chunks of a body, besides 8 for each of its bytes
 	in_max:      int,     // so much may wait before the receive is paused
-	out_max:     int,     // so much of the answers may wait before the next request is looked at
+	out_max:     int,     // so much of the answers may wait before the next request is looked at, and of what TLS says by itself
 	sides:       []^tls.Side,       // for each door the one that does TLS there. Nothing where everybody can read along
 	idle_us:     i64,
 	request_us:  i64,     // from the first byte of a request to the last one
@@ -247,6 +250,12 @@ destroy_server :: proc(s: ^Server) {
 	h1.destroy_common(&s.http)
 	destroy_scratch(&s.scratch)
 	delete(s.conns); delete(s.free); delete(s.pool); delete(s.ops)
+}
+
+// look lets TLS take what is new since the last time: certificates, and keys for tickets. Whoever knows the time calls it now and then.
+look :: proc(s: ^Server) {
+	if tls.planted(.Nobody_Looks_Without_Clients) { return }
+	for side, i in s.sides { if side != nil && s.heres[i] != nil { side.look(side, s.heres[i], s.clock) } }
 }
 
 buffer_of :: proc(s: ^Server, id: u16) -> []u8 { return s.pool[int(id) * (s.buffer_size + SLACK):][:s.buffer_size] }
@@ -384,18 +393,18 @@ completed :: proc(s: ^Server, c: ^Conn, done: io.Completion) {
 		c.flying -= {.Untaken}
 		stale := c.stale
 		c.stale = false
-		// A handshake has its time, and a byte now and then does not make that longer. Once we wait for the kernel, which has room and has not said so.
+		// A handshake has its time, and a byte now and then does not make that longer.
 		up := shaking(s, c) && c.checked >= c.began + s.shake_us && !planted(s, .Handshake_Byte_By_Byte)
 		if c.state != .Open || stale && !up || .Send not_in c.flying { break }
 		// Something has been taken since the last answer. Or all of it: then the kernel has room and has not said so yet, and nobody
 		// can blame the client. An old kernel that does not know the question leaves it to the clock.
 		n := int(done.res)
 		switch {
-		case up && (n != 0 || c.untaken == 0): end(s, c)
+		case up && (n != 0 || planted(s, .Blamed_For_The_Kernel)): end(s, c)
 		case n > 0 && n < c.untaken || n == 0 && !planted(s, .Nothing_Left_To_Take) || planted(s, .Every_Answer_Is_Progress): c.moved = c.checked
 		case c.checked >= c.moved + s.write_us: end(s, c)
 		}
-		if n >= 0 { c.untaken = n if n > 0 || up else max(int) }
+		if n >= 0 { c.untaken = n if n > 0 else max(int) }
 	case .Close:
 		release(s, c)
 		return
@@ -569,6 +578,8 @@ answers :: proc(s: ^Server, c: ^Conn) -> ^buf.Buf {
 @(private)
 say :: proc(s: ^Server, c: ^Conn, r: ^Response) {
 	if s.stopping { c.last = true }
+	// Half a record of the next request may be here already, and its time begins now, as when the server reads the first byte of one without TLS.
+	if !planted(s, .Clock_Of_The_Request_Before) { c.began = s.now }
 	// Whatever begins with 1 is no answer yet, and a status has three digits. A handler that wants something else has a mistake.
 	if r.status < 200 || r.status > 999 { r.status, r.body, r.fill = 500, nil, nil }
 	size := r.size if r.fill != nil else len(r.body)
@@ -730,6 +741,8 @@ reading :: proc(s: ^Server, c: ^Conn) {
 	#partial switch c.state {
 	case .Open:
 		full := int(c.input.len) > s.in_max && !ready(s, c) && !c.last
+		// A client can ask TLS for new keys again and again, and each time there is something to say. When it takes nothing of that, it is not heard.
+		if c.tls != nil && int(c.tls.out.len) > s.out_max && !c.last && !planted(s, .Only_Requests_Are_Paused) { full = true }
 		c.paused = full || c.paused && planted(s, .No_Receive_After_A_Pause)
 		// As long as it is armed and nobody is about to end it. A cancel can come too late, and then it needs another one.
 		if full && .Recv in c.flying && .Cancel not_in c.flying && s.now >= c.again {

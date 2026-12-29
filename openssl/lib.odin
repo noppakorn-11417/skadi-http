@@ -21,6 +21,12 @@ Lib :: struct {
 	SSL_CTX_set_cert_cb:                  proc "c" (ctx: rawptr, f: proc "c" (s, data: rawptr) -> c.int, data: rawptr),
 	SSL_CTX_set_alpn_select_cb:           proc "c" (ctx: rawptr, f: Choose_Protocol, data: rawptr),
 	SSL_CTX_set_tlsext_ticket_key_evp_cb: proc "c" (ctx: rawptr, f: Ticket_Key) -> c.int,
+	SSL_CTX_set_session_ticket_cb:        proc "c" (ctx: rawptr, gives: Ticket_Goes, takes: Ticket_Comes, data: rawptr) -> c.int,
+	SSL_CTX_set_session_id_context:       proc "c" (ctx: rawptr, b: rawptr, n: c.uint) -> c.int,
+	SSL_CTX_set_num_tickets:              proc "c" (ctx: rawptr, n: c.size_t) -> c.int,
+	SSL_get_session:                      proc "c" (s: rawptr) -> rawptr,
+	SSL_SESSION_set1_ticket_appdata:      proc "c" (session: rawptr, b: rawptr, n: c.size_t) -> c.int,
+	SSL_SESSION_get0_ticket_appdata:      proc "c" (session: rawptr, b: ^[^]u8, n: ^c.size_t) -> c.int,
 	SSL_new:                              proc "c" (ctx: rawptr) -> rawptr,
 	SSL_free:                             proc "c" (s: rawptr),
 	SSL_set_bio:                          proc "c" (s, read, write: rawptr),
@@ -36,7 +42,6 @@ Lib :: struct {
 	SSL_read:                             proc "c" (s, to: rawptr, n: c.int) -> c.int,
 	SSL_write:                            proc "c" (s, from: rawptr, n: c.int) -> c.int,
 	SSL_get_error:                        proc "c" (s: rawptr, result: c.int) -> c.int,
-	SSL_has_pending:                      proc "c" (s: rawptr) -> c.int,
 	SSL_shutdown:                         proc "c" (s: rawptr) -> c.int,
 	BIO_get_new_index:                    proc "c" () -> c.int,
 	BIO_meth_new:                         proc "c" (kind: c.int, name: cstring) -> rawptr,
@@ -80,6 +85,8 @@ Lib :: struct {
 
 @(private) Choose_Protocol :: #type proc "c" (s: rawptr, out: ^[^]u8, n: ^u8, theirs: [^]u8, size: c.uint, data: rawptr) -> c.int
 @(private) Ticket_Key      :: #type proc "c" (s: rawptr, name: ^[16]u8, iv: rawptr, cipher, mac: rawptr, seals: c.int) -> c.int
+@(private) Ticket_Goes     :: #type proc "c" (s, data: rawptr) -> c.int
+@(private) Ticket_Comes    :: #type proc "c" (s, session: rawptr, name: [^]u8, size: c.size_t, status: c.int, data: rawptr) -> c.int
 @(private) No_Password     :: #type proc "c" (to: [^]u8, n, writes: c.int, data: rawptr) -> c.int
 @(private) Param           :: struct { name: cstring, kind: c.uint, data: rawptr, size, returned: uint }
 

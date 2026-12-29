@@ -75,7 +75,7 @@ times :: #force_inline proc "contextless" (a: I8, f: Factor) -> I8 { return a * 
 @(private, enable_target_feature = FEATURES)
 near :: #force_inline proc "contextless" (a: I8) -> I8 { return a - high(a, I8(10)) * I8(Q) }
 
-// It goes in below 3 and comes out below 7 q + 3: every layer adds at most q.
+// It goes in below 3 and comes out below 7 q + 3: every layer adds at most q. Whoever goes through it exactly finds that it is never above 12,952.
 @(private, enable_target_feature = FEATURES)
 ntt :: proc "contextless" (r: ^Poly) #no_bounds_check {
 	#unroll for i in 0 ..< 8 {

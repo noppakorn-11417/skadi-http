@@ -8,6 +8,7 @@ import buf "../../buf"
 import core "../../core"
 import "../../crypt"
 import "../../crypt/pretended"
+import loop "../../loop"
 import tls "../../tls"
 import "../../tls13"
 
@@ -24,11 +25,13 @@ Attack :: enum u8 {
 	Only_H2,       // it speaks only what nobody here does
 	Wrong_Proof,   // a Finished that proves nothing
 	Too_Early,     // data before the Finished
+	Other_Hello,   // it is asked for another key, and says something else the second time
 	// Instead of a request
 	Flip,          // somebody changes one bit
 	Again,         // somebody sends a record a second time
 	Empty,         // records with nothing in them, for ever
 	New_Keys,      // new keys, for ever
+	In_Between,    // half a message, then a request, and then the other half
 	Cut,           // the network ends in the middle of a record
 }
 
@@ -37,7 +40,7 @@ Attack :: enum u8 {
 TOLD := [Attack]tls13.Alert {
 	.None = .Close_Notify, .Rubbish = .Decode_Error, .Long_Hello = .Illegal_Parameter, .Silent = .Close_Notify, .Only_H2 = .No_Application_Protocol,
 	.Wrong_Proof = .Decrypt_Error, .Too_Early = .Bad_Record_Mac, .Flip = .Bad_Record_Mac, .Again = .Bad_Record_Mac, .Empty = .Unexpected_Message,
-	.New_Keys = .Unexpected_Message, .Cut = .Close_Notify,
+	.New_Keys = .Unexpected_Message, .Cut = .Close_Notify, .Other_Hello = .Illegal_Parameter, .In_Between = .Unexpected_Message,
 }
 
 // Shown is a set of certificates that a door has had, and since when.
@@ -48,9 +51,11 @@ Tls_World :: struct {
 	sides:        [MOST_DOORS]^tls.Side,      // nobody where everybody can read along
 	shown:        [MOST_DOORS][16]Shown,
 	shows:        [MOST_DOORS]int,
-	same_seed:    bool,                       // both doors take each other's tickets
+	keys:         Keys,
 	seconds:      i64,                        // how long a ticket is good
+	longest:      i64,                        // and how long somebody can come back again and again, and never see a certificate
 	most_records: int,
+	at_once:      bool,                       // the server gives new keys as soon as somebody asks, as OpenSSL does it
 	reader:       int,                        // the client that reads now
 	wallet:       Wallet,                     // the last ticket that somebody got. The next one who comes takes it along
 	state:        u64,                        // of the random numbers
@@ -60,8 +65,16 @@ Tls_World :: struct {
 	perhaps:      [512]u64,                   // one bit for each secret, so that most words need no look into the map
 }
 
-// Wallet is a ticket, who has given it, and when that was: the server writes into it when the connection began, as its own clock says.
-Wallet :: struct { ticket: tls13.Ticket, door: int, from, to: i64 }
+// Keys says where the keys come from that seal the tickets.
+Keys :: enum u8 {
+	Same,          // both doors have the same seed and the same certificates, as two servers of one house
+	Each,          // each has a seed that somebody gave it
+	Own,           // each makes them itself, and new ones when it gets other certificates
+}
+
+// Wallet is a ticket, who has given it, and when that was: the server writes into it when the connection began, as its own clock says. And it is the
+// certificate that the client has seen, which may be some tickets ago.
+Wallet :: struct { ticket: tls13.Ticket, door: int, from, to: i64, paper: int, saw: [2]i64 }
 
 // A second of the wall is a millisecond here, so that a ticket can get old in a run.
 SECOND  :: 1000
@@ -71,7 +84,7 @@ wall    :: proc() -> i64 { return wall_at(here.now) }
 // ---- certificates
 
 // What the certificates of a door are for. In the second set one name stands after a star, which is good for it too, and in the third one a
-// certificate is very long.
+// certificate is very long. The first one is the same in both.
 @(private)
 SETS := [3][2]string{{"a.test", "*.b.test"}, {"*.b.test", "a.test,x.b.test"}, {"*.b.test", "long.test,a.test"}}
 NAMES := [5]string{"a.test", "x.b.test", "", "nobody.test", "long.test"}
@@ -91,6 +104,7 @@ make_papers :: proc "contextless" () {
 	context = runtime.default_context()
 	pem :: proc(text: string) -> []u8 { return transmute([]u8)fmt.aprintf("-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n", base64.encode(transmute([]u8)text)) }
 	for &door, d in papers { for &set, s in door { for &p, i in set {
+		if s == 2 && i == 0 { p = door[1][0]; continue }
 		filler := strings.repeat("the numbers of a key. ", 900 if strings.has_prefix(SETS[s][i], "long") else 4)
 		text := pem(fmt.aprintf("%s%s\n%d%d%d%s", "R" if i == 1 && s == 0 else "E", SETS[s][i], d, s, i, filler))
 		p = {text, text}
@@ -109,12 +123,19 @@ random_bytes :: proc(data: rawptr, b: []u8) {
 	}
 }
 
+// paper_of is the number of a certificate, and house_of says whose papers a door has.
+@(private)
+paper_of :: proc(house, set, which: int) -> int { return house * 6 + (1 if set == 2 && which == 0 else set) * 2 + which }
+@(private)
+house_of :: proc(w: ^World, door: int) -> int { return 0 if w.tls.keys == .Same else door }
+
 // begin_tls gives a door the certificates of a set, or none when that is below 0.
-begin_tls :: proc(w: ^World, seed: int, sets: [MOST_DOORS]int, same_seed: bool, seconds: i64, most_records: int) {
+begin_tls :: proc(w: ^World, seed: int, sets: [MOST_DOORS]int, keys: Keys, seconds, longest: i64, most_records: int) {
 	t := &w.tls
-	t.on, t.state, t.wallet, t.same_seed, t.seconds, t.most_records = true, u64(seed) * 2 + 1, {}, same_seed, seconds, most_records
+	t.on, t.state, t.wallet, t.keys, t.seconds, t.most_records = true, u64(seed) * 2 + 1, {}, keys, seconds, most_records
+	t.longest = longest if longest > 0 else tls.WEEK
 	fresh(&t.seals); fresh(&t.records); fresh(&t.secrets)
-	t.perhaps, t.sides, t.shows = {}, {}, 0
+	t.perhaps, t.sides, t.shows, tls.copies = {}, {}, 0, 0
 	pretended.watch = {
 		data = w,
 		sealed = proc(data: rawptr, key, nonce: u64) {
@@ -136,9 +157,10 @@ begin_tls :: proc(w: ^World, seed: int, sets: [MOST_DOORS]int, same_seed: bool, 
 	context.allocator = allocator_of(&w.drawer)
 	for set, d in sets {
 		if set < 0 { continue }
-		seed := [32]u8{7 = 1, 8 = 0 if same_seed else u8(d)}
+		seed := [32]u8{7 = 1, 8 = 0 if keys == .Same else u8(d)}
+		if keys == .Own { seed = {} }
 		err: tls.Error
-		t.sides[d], err = tls13.server({certificates = papers[d][set][:], tickets = seconds, seed = seed}, {random = {random_bytes, w}, most_records = u64(most_records)})
+		t.sides[d], err = tls13.server({certificates = papers[house_of(w, d)][set][:], tickets = seconds, seed = seed}, {random = {random_bytes, w}, most_records = u64(most_records), longest = longest})
 		fmt.assertf(err == .None, "good certificates are refused: %v", err)
 		t.shown[d][0], t.shows[d] = {set, 0}, 1
 	}
@@ -158,16 +180,17 @@ end_tls :: proc(w: ^World) {
 	w.tls.on, w.tls.sides = false, {}
 }
 
-// renew: somebody has new certificates for a door. When they are no good, those that are there have to stay.
-renew :: proc(w: ^World, door: int) {
+// renew: somebody has new certificates for a door. When they are no good, those that are there have to stay. Which ones it are is a choice, or `which`
+// says it, and one more.
+renew :: proc(w: ^World, door, which: int) {
 	t := &w.tls
 	if t.sides[door] == nil { return }
-	side := t.sides[door]
-	set, bad := pick(&w.c, len(SETS)), pick(&w.c, 5) - 2
+	side, mine := t.sides[door], &papers[house_of(w, door)]
+	set, bad := pick(&w.c, len(SETS)) if which == 0 else which - 1, pick(&w.c, 5) - 2
 	refused := w.drawer.refused
 	err: tls.Error
 	with_mistakes(w, true)
-	if bad >= 0 { err = side.renew(side, {papers[door][set][0], bad_papers[bad]}) } else { err = side.renew(side, papers[door][set][:]) }
+	if bad >= 0 { err = side.renew(side, {mine[set][0], bad_papers[bad]}) } else { err = side.renew(side, mine[set][:]) }
 	with_mistakes(w, false)
 	judge_the_certificates(w)
 	if w.telling { tell(w, "somebody brings new certificates for door %d: %v", door, err) }
@@ -186,15 +209,32 @@ judge_the_certificate :: proc(w: ^World, who: int, certificate: []u8) {
 	c := &w.clients[who]
 	_, _, rest := strings.partition(string(certificate), "\n")
 	if len(rest) < 3 || rest[0] < '0' || rest[1] < '0' || rest[2] < '0' || rest[0] > '1' || rest[1] > '2' || rest[2] > '1' { fail(w, "client %d gets something that is no certificate", who); return }
-	door, set, which := int(rest[0] - '0'), int(rest[1] - '0'), int(rest[2] - '0')
-	if door != c.door { fail(w, "client %d came to door %d, and gets a certificate of door %d", who, c.door, door); return }
-	t := &w.tls
-	found := t.shows[door] == len(t.shown[door])
-	for x, i in t.shown[door][:t.shows[door]] { found |= x.set == set && x.since <= w.now && (i + 1 == t.shows[door] || t.shown[door][i + 1].since >= w.socks[c.sock].first_at) }
-	if !found { fail(w, "client %d gets a certificate that door %d has not had since it came", who, door); return }
+	c.paper = paper_of(int(rest[0] - '0'), int(rest[1] - '0'), int(rest[2] - '0'))
+	if some, _ := would_get(w, who, c.paper); some { return }
+	for x in sets_since(w, who) { for which in 0 ..< 2 { if c.paper == paper_of(house_of(w, c.door), x.set, which) { fail(w, "client %d wants %q, and gets certificate %d of that set", who, c.name, which); return } } }
+	fail(w, "client %d gets a certificate that door %d has not had since it came", who, c.door)
+}
+
+// sets_since are the certificates that a door has had since a client said its first word.
+@(private)
+sets_since :: proc(w: ^World, who: int) -> []Shown {
+	c, t := &w.clients[who], &w.tls
+	all := t.shown[c.door][:t.shows[c.door]]
+	for len(all) > 1 && all[1].since < w.socks[c.sock].first_at { all = all[1:] }
+	return all
+}
+
+// would_get says whether a client may get this certificate, and whether it has to be this one.
+@(private)
+would_get :: proc(w: ^World, who, paper: int) -> (some, all: bool) {
+	c := &w.clients[who]
 	name := 0
 	for NAMES[name] != c.name { name += 1 }
-	if right := RIGHT_ONE[set][name]; which != right { fail(w, "client %d wants %q, and gets certificate %d of that set and not %d", who, c.name, which, right) }
+	all = true
+	for x in sets_since(w, who) { if paper == paper_of(house_of(w, c.door), x.set, RIGHT_ONE[x.set][name]) { some = true } else { all = false } }
+	// Nobody has written down what came after so many.
+	if w.tls.shows[c.door] == len(w.tls.shown[0]) { return true, false }
+	return
 }
 
 // has_a_secret looks into memory that the server gives back.
@@ -271,6 +311,7 @@ tls_hear :: proc(w: ^World, who: int, data: []u8) {
 	rest := slice_of(w, data)
 	loop: for {
 		before, keys := c.tls.out.len, c.tls.rx.secret
+		if c.keen > 0 { c.tls.idle = 0 }      // it has asked for all these keys, so they are no reason to go
 		used, event, text := tls13.step(c.tls, rest)
 		rest = rest[used:]
 		if w.failure != "" { return }
@@ -278,26 +319,36 @@ tls_hear :: proc(w: ^World, who: int, data: []u8) {
 		if w.telling && event != .More && event != .Data { tell(w, "client %d hears %v, and is in %v%s", who, event, c.tls.state, fmt.tprintf(": %v", c.tls.alert) if event == .Failed || event == .Closed else "") }
 		#partial switch event {
 		case .More: break loop
-		case .Next: if !c.shook { c.greeted_by = w.now }
+		case .Next:
 		case .Data: hear(w, who, text)
 		case .Closed: c.goodbye = true
 		case .Failed:
 			switch {
 			case c.tls.out.len > before: fail(w, "client %d cannot read what the server says: %v", who, c.tls.alert)
-			case c.attacked && c.tls.alert == TOLD[c.attack], w.memory.refused > 0 && c.tls.alert == .Internal_Error: c.told = true
+			case c.attacked && c.tls.alert == TOLD[c.attack], refused_since(&w.memory, w.socks[c.sock].accepted) && c.tls.alert == .Internal_Error: c.told = true
 			case: fail(w, "client %d is told %v for no reason", who, c.tls.alert)
 			}
 		}
 		if w.failure != "" { return }
 	}
 	if c.wallet.ticket.count > 0 {
-		w.tls.wallet = {c.wallet.ticket, c.door, w.socks[c.sock].first_at, w.now}
-		w.tls.wallet.ticket.count, c.wallet.ticket.count = 0, 0
+		x := Wallet{c.wallet.ticket, c.door, w.socks[c.sock].first_at, w.now, c.paper, {w.socks[c.sock].first_at, w.now}}
+		if c.tls.resumed { x.paper, x.saw = c.wallet.paper, c.wallet.saw }
+		x.ticket.count, c.wallet.ticket.count = 0, 0
+		w.tls.wallet = x
+		judge_the_life(w, who, &x)
+		if w.failure != "" { return }
 	}
 	if c.tls.state == .Answer && c.tls.out.len > 0 {
 		// It has to say hello a second time, with another key. The server looks at the ticket in that one.
+		if c.attack == .Other_Hello {
+			// One bit of its random number is another one. That stands behind the word that means nothing, and the heads of the record and of the message.
+			said := buf.bytes(c.tls.out)
+			said[6 + 5 + 4 + 2 + pick(&w.c, 32)] ~= 1
+		}
 		flush(c)
 		c.greeting, c.greeted_at = len(c.wire), 0
+		if c.attack == .Other_Hello { c.attacked, c.strikes = true, len(c.wire) }
 	}
 	if c.tls.open && !c.shook {
 		c.shook = true
@@ -327,24 +378,50 @@ slice_of :: proc(w: ^World, data: []u8) -> []u8 {
 	return b[:len(data)]
 }
 
-// judge_the_ticket: one is good on every thread and at every door that has the same keys, for so many seconds and not longer.
+// judge_the_ticket: one is good on every thread and at every door that has the same keys, for so many seconds and not longer, and only as long as the
+// client would see the same certificate without it.
 @(private)
 judge_the_ticket :: proc(w: ^World, who: int) {
-	c := &w.clients[who]
+	c, t := &w.clients[who], &w.tls
 	speaks := false
 	for p in c.mine.protocols { speaks |= p == "http/1.1" }
 	if c.tls.protocol != ("http/1.1" if speaks else "") { fail(w, "client %d speaks %q", who, c.tls.protocol); return }
 	if !c.offered { if c.tls.resumed { fail(w, "client %d comes back with a ticket that it does not have", who) }; return }
-	if !w.tls.same_seed && c.wallet.door != c.door || crypt.hash_size(c.offers) != crypt.hash_size(c.tls.suite) {
+	x := &c.wallet
+	if t.keys != .Same && x.door != c.door || crypt.hash_size(c.offers) != crypt.hash_size(c.tls.suite) {
 		if c.tls.resumed { fail(w, "client %d comes back with a ticket that nobody here can have given", who) }
 		return
 	}
 	// The clock of a thread may be late, but never early. That counts for the one who gave the ticket and for the one who gets it.
 	late := (w.f.wall + w.f.tolerance) / SECOND + 1
-	least := wall_at(w.socks[c.sock].first_at) - late - wall_at(c.wallet.to)
-	most  := wall_at(w.now) - wall_at(c.wallet.from) + late
-	if c.tls.resumed && least > w.tls.seconds { fail(w, "client %d comes back with a ticket that is %d s old, and it was good for %d", who, least, w.tls.seconds) }
-	if !c.tls.resumed && most <= w.tls.seconds && w.memory.refused == 0 && !w.stalled { fail(w, "the ticket of client %d is not older than %d s, and the server does not take it", who, most) }
+	came := w.socks[c.sock].first_at
+	passed :: proc(w: ^World, came, late: i64, since: [2]i64) -> (least, most: i64) { return wall_at(came) - late - wall_at(since[1]), wall_at(w.now) - wall_at(since[0]) + late }
+	young, old := passed(w, came, late, {x.from, x.to})
+	short, long := passed(w, came, late, x.saw)
+	some, all := would_get(w, who, x.paper)
+	// Have there been new keys since then?
+	surely, perhaps: bool
+	if n := t.shows[c.door]; t.keys == .Own {
+		perhaps = n == len(t.shown[0])
+		for i in 1 ..< n { if at := t.shown[c.door][i].since; t.shown[c.door][i].set != t.shown[c.door][i - 1].set { surely ||= at > x.to && at < came; perhaps ||= at >= x.from } }
+	}
+	switch {
+	case !c.tls.resumed:
+		if old > t.seconds || long > t.longest || !all || perhaps || w.memory.refused > 0 || w.stalled { return }
+		fail(w, "the ticket of client %d is not older than %d s, and the server does not take it", who, old)
+	case young > t.seconds: fail(w, "client %d comes back with a ticket that is %d s old, and it was good for %d", who, young, t.seconds)
+	case short > t.longest: fail(w, "client %d comes back, and it is %d s since it has seen a certificate, and not at most %d", who, short, t.longest)
+	case !some: fail(w, "client %d comes back with a ticket for a certificate that nobody would show it", who)
+	case surely: fail(w, "client %d comes back with a ticket that was sealed when there were other certificates", who)
+	}
+}
+
+// judge_the_life: what the server says about a ticket has to be true.
+@(private)
+judge_the_life :: proc(w: ^World, who: int, x: ^Wallet) {
+	late := (w.f.wall + w.f.tolerance) / SECOND + 1
+	most := min(w.tls.seconds, wall_at(x.saw[1]) + w.tls.longest - wall_at(x.from) + late)
+	if x.ticket.life <= 0 || x.ticket.life > most { fail(w, "client %d hears that its ticket is good for %d s, and it is for %d", who, x.ticket.life, most) }
 }
 
 // say_up_to puts the script up to here on the wire: as it is, or in as many records as the client likes.
@@ -367,12 +444,12 @@ say_up_to :: proc(w: ^World, who, upto: int) {
 		stop := upto if together || k == len(c.wants) else min(upto, c.wants[k].end)
 		for rest := c.script[c.said:stop]; len(rest) > 0; {
 			keys := len(c.wire)
-			if chance(&w.c, w.f.new_keys) {
-				wanted := pick(&w.c, 2) == 1
-				_ = tls13.update(c.tls, wanted)
+			if c.keen > 0 || chance(&w.c, w.f.new_keys) {
+				wanted := c.keen > 0 || pick(&w.c, 2) == 1
+				for _ in 0 ..< max(c.keen, 1) { _ = tls13.update(c.tls, wanted) }
 				if wanted && !c.wants_keys { c.wants_keys, c.old_keys, c.asked_keys = true, c.new_keys, stop - len(rest) }
 			} else if c.tls.owes { _ = tls13.update(c.tls, false) }
-			n := some(w, len(rest), w.f.cut)
+			n := some(w, len(rest), w.f.cut) if c.keen == 0 else min(len(rest), 8)
 			flush(c)
 			c.record = len(c.wire)
 			// New keys are no request. It begins with the record that has its first byte.
@@ -411,6 +488,11 @@ attack_now :: proc(w: ^World, who: int) {
 	case .Again: for i in c.record ..< before { append(&c.wire, c.wire[i]) }
 	case .Empty: for _ in 0 ..< 40 { tls13.say_anything(c.tls, 23, nil) }
 	case .New_Keys: for _ in 0 ..< 40 { _ = tls13.update(c.tls, false) }
+	case .In_Between:
+		tls13.say_anything(c.tls, 22, {24, 0})
+		_ = tls13.seal(c.tls, c.script[k.begin:k.end])
+		flush(c)
+		tls13.say_anything(c.tls, 22, {0, 1, 0})
 	case .Cut:
 		_ = tls13.seal(c.tls, c.script[k.begin:k.end])
 		flush(c)
@@ -435,7 +517,7 @@ judge_a_session :: proc(w: ^World, c: ^core.Conn) {
 	case int(x.raw.cap) > 2 * w.socks[w.fds[c.fd]].read + tls.SLACK: fail(w, "%d bytes have come, and %d are kept for a record", w.socks[w.fds[c.fd]].read, x.raw.cap)
 	case x.part.cap > 0 && x.part.len == 0: fail(w, "%d bytes are kept for a message that is not there", x.part.cap)
 	case x.hand != nil:
-		if _, period := tls13.what_it_has(w.server.heres[c.door]); period < x.hand.now / w.tls.seconds { fail(w, "the keys for tickets are those of period %d, and this one is %d", period, x.hand.now / w.tls.seconds) }
+		if _, _, period, _ := tls13.what_it_has(w.tls.sides[c.door], w.server.heres[c.door]); period < x.hand.now / w.tls.seconds { fail(w, "the keys for tickets are those of period %d, and this one is %d", period, x.hand.now / w.tls.seconds) }
 	}
 }
 
@@ -444,10 +526,24 @@ judge_a_session :: proc(w: ^World, c: ^core.Conn) {
 judge_the_certificates :: proc(w: ^World) {
 	for &t in w.sides[:w.f.threads] {
 		if t.server == nil { continue }
-		for here in t.server.heres {
+		for here, door in t.server.heres {
 			if here == nil { continue }
-			if p, _ := tls13.what_it_has(here); len(p) > 0 && !is_live(&w.drawer, p) { fail(w, "thread %d has certificates that somebody has thrown away", t.number); return }
+			if p, _, _, _ := tls13.what_it_has(w.tls.sides[door], here); len(p) > 0 && !is_live(&w.drawer, p) { fail(w, "thread %d has certificates that somebody has thrown away", t.number); return }
 		}
+	}
+}
+
+// judge_what_is_old: also a thread that nobody comes to has to look for new certificates and keys now and then, so that the old ones are gone.
+@(private)
+judge_what_is_old :: proc(w: ^World) {
+	slack := loop.LONGEST + w.f.wall + w.f.tolerance
+	if w.now < slack || w.stalled || w.drawer.refused > 0 { return }
+	for here, door in w.server.heres {
+		if here == nil { continue }
+		_, newest, period, _ := tls13.what_it_has(w.tls.sides[door], here)
+		since := w.now - w.tls.shown[door][w.tls.shows[door] - 1].since
+		if !newest && since > slack { fail(w, "thread %d still has the certificates of before, %d us after there are others", w.t.number, since); return }
+		if least := wall_at(w.now - slack) / w.tls.seconds; period < least { fail(w, "thread %d has the keys for tickets of period %d, and it is %d at least", w.t.number, period, least); return }
 	}
 }
 

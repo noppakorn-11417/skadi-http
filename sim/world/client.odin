@@ -80,14 +80,15 @@ Client :: struct {
 	worst:     i64,         // the longest time that bytes waited for this client
 	// with TLS
 	secure:      bool,        // it speaks TLS
+	keen:        int,         // so often it asks for new keys before every few bytes
 	mine:        tls13.Config,
 	tls:         ^tls13.Conn,
 	name:        string,      // for whom it wants a certificate
 	wallet:      Wallet,
+	paper:       int,         // the certificate that it has seen
 	offered:     bool,        // it has shown a ticket, which belongs to this suite
 	offers:      crypt.Suite,
 	shook:       bool,        // the handshake is through, as the client sees it
-	greeted_by:  i64,         // when the last word of the server's part came
 	shaken:      int,         // where its part of the handshake ends on the wire
 	shaken_at:   i64,         // when that was there
 	greeting:    int,         // the same for its hello
@@ -209,9 +210,10 @@ patience :: proc(w: ^World, who: int) {
 	for &k, i in c.wants {
 		if k.asked_at == 0 || k.go_on || w.now < k.asked_at + PATIENCE { continue }
 		k.go_on = true
-		if i != c.answered || c.stuck_at >= 0 || c.eaten < s.delivered || c.worst > w.f.tolerance || s.arrived < c.written || w.stalled || w.memory.refused > 0 || w.stopped_at > 0 || s.accepted == 0 || c.closing || c.told || c.saw_end || c.saw_reset || c.attacked { continue }
-		// Its head was cut into pieces, and the last one came late. Or it could only come in when somebody else had left.
-		if w.now - max(s.accepted, s.arrived_at, s.last_ask, c.done_at) < w.f.tolerance + 4 * i64(w.f.net + w.f.net_more) + c.chews { continue }
+		if i != c.answered || c.stuck_at >= 0 || c.eaten < s.delivered || c.worst > w.f.tolerance || s.arrived < c.written || w.stalled || refused_since(&w.memory, s.accepted) || w.stopped_at > 0 || s.accepted == 0 || c.closing || c.told || c.saw_end || c.saw_reset || c.attacked { continue }
+		// Its head was cut into pieces, and the last one came late. Or it could only come in when somebody else had left. Or it has asked for so many new
+		// keys that they are still on their way.
+		if w.now - max(s.accepted, s.arrived_at, s.last_ask, c.done_at, c.moved_at) < w.f.tolerance + 4 * i64(w.f.net + w.f.net_more) + c.chews { continue }
 		if w.f.descriptors <= len(w.clients) || w.config.slots <= len(w.clients) { continue }
 		fail(w, "client %d waits for a word before it sends a body, and nobody says it", who)
 		return
@@ -295,7 +297,7 @@ hear :: proc(w: ^World, who: int, data: []u8) {
 		if c.tls != nil && c.attack != .None && c.answered >= c.attack_want && status != 408 { fail(w, "client %d gets an answer after %v", who, c.attack); return }
 		// A request that took too long gets its answer before anybody could read what came with it.
 		if c.tls != nil && status != 408 { judge_the_keys(w, who, k); if w.failure != "" { return } }
-		if status == 500 && w.memory.refused > 0 && c.last { c.lost = true; c.closing = true; return }
+		if status == 500 && refused_since(&w.memory, w.socks[c.sock].accepted) && c.last { c.lost = true; c.closing = true; return }
 		// The answer to a question can get lost in two ways: the database is gone, or there is no memory for the letter with it.
 		no_answer := status == 503 && k.kind == .Ask && w.gone_asks[k.id] || status == 500 && (k.kind == .Ask || k.kind == .Wait) && w.papers.refused > 0
 		if status != k.status && !(status == 408 && (slow(w, k) || c.attacked)) && !no_answer { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
@@ -320,7 +322,7 @@ answer_done :: proc(w: ^World, who: int) {
 judge_the_end :: proc(w: ^World, who: int) {
 	c := &w.clients[who]
 	s := &w.socks[c.sock]
-	if c.lost || s.refused || w.memory.refused > 0 || s.accepted == 0 { return }
+	if c.lost || s.refused || refused_since(&w.memory, s.accepted) || s.accepted == 0 { return }
 	// The server had to stop, and nobody had any time left.
 	if out_of_time(w) { return }
 	unread := max(c.worst, w.now - c.moved_at if s.delivered < len(s.stream) else 0) > w.config.write_us - w.f.tolerance
@@ -334,7 +336,7 @@ judge_the_end :: proc(w: ^World, who: int) {
 		if s.heard == 0 && (over || unsaid) { return }
 		// When something of the server was still on its way, there is no place for a goodbye. Otherwise nobody could say without one whether the server
 		// ends it or somebody on the way.
-		if over && c.tls != nil && !c.goodbye && (s.behind || c.greeted_by > up || !c.shook && (c.tls.partial || c.tls.state != .Answer)) { return }
+		if over && c.tls != nil && !c.goodbye && s.behind { return }
 		// Whoever breaks the rules in time hears of it. For a hello and the like that is the time for the handshake.
 		in_time := s.accepted + w.config.shake_us if c.attack < .Flip else max(s.accepted, s.taken_at) + w.config.idle_us
 		if w.stopped_at > 0 && c.attack >= .Flip { in_time = min(in_time, w.stopped_at) }

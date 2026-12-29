@@ -199,7 +199,7 @@ ready_wait :: proc(e: ^ready.Engine, at_most: i64) {
 	t := w.t
 	if len(e.turn) > 0 { fail(w, "a list of %d descriptors is gone through, and stays", len(e.turn)); return }
 	for &s in w.socks { if s.side == t.number { s.reads = 0 } }
-	t.accepts = 0
+	t.accepts = {}
 	pass(w)
 	if w.failure != "" { return }
 	// Whoever has rung ends the sleep, whether there is something else or not.
@@ -250,11 +250,12 @@ ready_wait :: proc(e: ^ready.Engine, at_most: i64) {
 ready_accept :: proc(fd: i32) -> int {
 	w := here
 	if !w.engine.fds[fd].reads { fail(w, "somebody is let in, and nobody has asked for that"); return ready.AGAIN }
-	w.accepts += 1
-	if w.accepts > 8 * w.engine.share { fail(w, "so many come in that the others do not get their turn"); return ready.AGAIN }
+	door := LISTENER - int(fd)
+	w.accepts[door] += 1
+	if w.accepts[door] > 8 * w.engine.share { fail(w, "so many come in that the others do not get their turn"); return ready.AGAIN }
 	pass(w)
 	if w.failure != "" { return ready.AGAIN }
-	res, nobody := let_in(w, LISTENER - int(fd))
+	res, nobody := let_in(w, door)
 	if nobody { return ready.AGAIN }
 	if w.telling { tell(w, "kernel  somebody comes in: %s", name_of(res)) }
 	return res
@@ -277,7 +278,7 @@ ready_recv :: proc(fd: i32, b: []u8, only_a_look: bool) -> int {
 		n := min(len(b), s.arrived - s.read)
 		copy(b, w.clients[s.client].wire[s.read:][:n])
 		if only_a_look { return n }
-		s.read, s.read_at = s.read + n, w.now
+		s.read += n
 		if w.telling { tell(w, "kernel  gives %d bytes from %d", n, fd) }
 		look(w, s.client)
 		return n

@@ -14,7 +14,11 @@ import "../buf"
 // The simulation in ../sim is built with -define:SKADI_SIM=true. It puts in one mistake after the other, and has to find each of them. Without that
 // `planted` is always false, and nothing of this is in the program.
 PLANTED :: #config(SKADI_SIM, false)
-when PLANTED { @(thread_local) bug: Bug }
+when PLANTED {
+	@(thread_local) bug: Bug
+	@(thread_local) at_once: bool      // new keys go out as soon as somebody asks for them, as OpenSSL does it, and not with the next answer
+	@(thread_local) copies: u8         // so often somebody has got the keys for tickets
+}
 planted :: #force_inline proc "contextless" (b: Bug) -> bool { when PLANTED { return bug == b } else { return false } }
 
 Bug :: enum {
@@ -23,8 +27,10 @@ Bug :: enum {
 	Old_Certificates,                 // nobody looks whether there are new ones
 	Thrown_Away_In_Use,               // the old ones go at once, and another thread still has them
 	Never_Thrown_Away,
-	Own_Keys_For_Tickets,             // each thread begins with the time of its first client, and no other thread can open its tickets
+	Own_Keys_For_Tickets,             // each thread has others, and none can open the tickets of another one
 	Keys_Of_Tickets_Stay,             // so whoever steals them can open all tickets that there ever were
+	Stolen_Keys_Stay_Good,            // there are new certificates, because somebody has stolen the old ones, and the keys of the tickets go on as they were
+	Nobody_Looks_Without_Clients,     // a thread that nobody comes to keeps old certificates and old keys, for days
 	// In ../tls13
 	Same_Nonce,                       // of several records in a row only the last one is counted
 	Keys_For_Ever,                    // one key seals more records than it may
@@ -32,8 +38,12 @@ Bug :: enum {
 	Secrets_Left_Behind,              // in memory that goes back
 	Handshake_Kept,                   // it is through, and its secrets are still there
 	Old_Ticket_Taken,
+	Tickets_For_Ever,                 // each connection gives a new ticket, so whoever comes every day never has to see a certificate again
+	Ticket_For_Any_Certificate,       // it was given under one that is not here any more
+	Second_Hello_Not_Compared,        // we ask for another key, and somebody comes with another hello
 	Ticket_Of_The_Last_Period_Refused,
 	Nothing_For_Ever,                 // empty records and new keys, one after the other, as many as somebody likes
+	Something_In_Between,             // half a message, then a record of another kind, and then the other half
 	Any_Length,                       // of a message, as it says itself
 	First_Certificate_For_All,
 	Finished_Not_Looked_At,
@@ -68,18 +78,22 @@ Session :: struct {
 
 // Side is one of the two, with its certificates. Many threads have it at once.
 Side :: struct {
-	// Every thread begins and ends once. What it gets there belongs to it alone, and all its sessions come from that.
+	// Every thread begins and ends once. What it gets there belongs to it alone, and all its sessions come from that. `protocols` is not copied, so the
+	// list has to stay until the end.
 	begin:   proc(side: ^Side, protocols: []string, memory: runtime.Allocator) -> (here: rawptr, ok: bool),
 	end:     proc(side: ^Side, here: rawptr),
 	// `now` is in seconds, for tickets. It gives nothing when there is no memory.
 	accept:  proc(side: ^Side, here: rawptr, memory: runtime.Allocator, now: i64) -> ^Session,
+	// look takes what is new: certificates, and the keys for tickets. `accept` does that too, but nobody may come for days, and what is old should not
+	// stay in memory for so long.
+	look:    proc(side: ^Side, here: rawptr, now: i64),
 	// step changes what is in `data`. It is called until it wants more, also when nothing is left.
 	step:    proc(s: ^Session, data: []u8) -> (used: int, event: Event, text: []u8),
 	// seal puts a text into `out`. It says false when that cannot be, and then the connection is of no use any more.
 	seal:    proc(s: ^Session, text: []u8) -> bool,
 	close:   proc(s: ^Session),       // says goodbye
 	destroy: proc(s: ^Session),
-	// New certificates, for whoever comes from now on. When they are not good, those that are there stay.
+	// New certificates, for whoever comes from now on. When they are not good, those that are there stay. It may be called from any thread.
 	renew:   proc(side: ^Side, certificates: []Certificate) -> Error,
 	free:    proc(side: ^Side),       // when no thread has it any more
 }
@@ -87,12 +101,16 @@ Side :: struct {
 // Config is what both sides take.
 Config :: struct {
 	certificates: []Certificate,     // the first one is for clients that name nobody, or somebody whom nobody here is
-	tickets:      i64,               // for so many seconds a client may come back without a new proof of who the server is. 0 means two hours
+	// For so many seconds a client may come back with a ticket, and needs no new proof of who the server is. 0 means two hours, and more than a week counts
+	// as a week, as TLS 1.3 says. With every ticket it gets another one, and that also ends a week after it has seen a certificate. A ticket is good as
+	// long as that certificate is here. Less than 0 means that there are no tickets.
+	tickets:      i64,
 	// The keys of the tickets come from here. Servers that have the same one take each other's tickets, also after a restart. Nothing means that
-	// this one takes a random one of its own.
+	// this one takes a random one of its own, and another one whenever `renew` brings another certificate. Whoever gives a seed has to change it
+	// himself when somebody may have stolen it.
 	seed:         [32]u8,
 }
-TWO_HOURS :: 7200
+TWO_HOURS, WEEK :: 7200, 604_800
 
 // Certificate is a chain, with the one of the server first, and the key that belongs to it. Both are texts in PEM. Nobody has to keep them.
 Certificate :: struct { chain, key: []u8 }

@@ -126,7 +126,7 @@ work :: proc(job: ^Job) {
 			}
 		}
 		free_all(context.temp_allocator)
-		if job.until != {} && time.tick_diff(time.tick_now(), job.until) < 0 { sync.atomic_store(&job.next, job.last) }
+		if job.until != {} && time.tick_diff(time.tick_now(), job.until) < 0 { break }        // and `next` says where to go on
 	}
 	sync.atomic_add(&job.runs, runs)
 	sync.atomic_add(&job.events, events)
@@ -278,18 +278,26 @@ main :: proc() {
 	case "hunt":
 		bug := mistake_of(2)
 		tell_of_a_crash(bug)
-		job := Job{next = 1, last = max(i64) / 2, bug = bug, stop_at_first = true, until = time.tick_add(time.tick_now(), time.Duration(number(3, 5)) * time.Second)}
-		took := many(&job, THREADS)
-		if len(job.found) == 0 {
-			// Some need things to happen in an order that chance hardly ever has. The small stories have it.
-			total, bad, story, what := all_stories(2, bug, true)
-			if bad == 0 { fmt.printfln("%-30v %10d %9.1f   NOT FOUND", bug.name, int(job.runs) + total, time.duration_milliseconds(took)); os.exit(1) }
-			fmt.printfln("%-30v %10d %9.1f   story %d: %s", bug.name, int(job.runs) + total, time.duration_milliseconds(took), story, what)
-			return
+		job := Job{next = 1, last = max(i64) / 2, bug = bug, stop_at_first = true}
+		start, tried, limit := time.tick_now(), 0, number(3, 5)
+		so_far :: proc(start: time.Tick) -> f64 { return time.duration_milliseconds(time.tick_since(start)) }
+		// First comes chance. Some need things to happen in an order that it hardly ever has, and the small stories have it. Whatever they do not have
+		// either gets the rest of the time, and then stories with two changes.
+		for part in ([]struct { seconds, changes: int }{{min(2, limit), 1}, {limit, 2}}) {
+			job.until = time.tick_add(start, time.Duration(part.seconds) * time.Second)
+			many(&job, THREADS)
+			if len(job.found) > 0 {
+				first := job.found[0]
+				for f in job.found { if f.seed < first.seed { first = f } }
+				fmt.printfln("%-30v %10d %9.1f   seed %d: %s", bug.name, first.seed, so_far(start), first.seed, first.what)
+				return
+			}
+			total, bad, story, what := all_stories(part.changes, bug, true)
+			tried += total
+			if bad > 0 { fmt.printfln("%-30v %10d %9.1f   story %d: %s", bug.name, int(job.runs) + tried, so_far(start), story, what); return }
 		}
-		first := job.found[0]
-		for f in job.found { if f.seed < first.seed { first = f } }
-		fmt.printfln("%-30v %10d %9.1f   seed %d: %s", bug.name, first.seed, time.duration_milliseconds(took), first.seed, first.what)
+		fmt.printfln("%-30v %10d %9.1f   NOT FOUND", bug.name, int(job.runs) + tried, so_far(start))
+		os.exit(1)
 	case "story":
 		w := world.make_world()
 		w.telling = true
@@ -364,7 +372,7 @@ main :: proc() {
 		}
 		fmt.printfln("%d runs, each twice: %016x on %v %v", number(2, 10_000), sum, ODIN_OS, ODIN_ARCH)
 	case:
-		fmt.eprintln("run, tell, shrink, mistakes or same")
+		fmt.eprintln("run, tell, shrink, hunt, names, story, all, litmus or same")
 		os.exit(2)
 	}
 	_ = mem.Megabyte
