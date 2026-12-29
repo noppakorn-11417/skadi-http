@@ -468,7 +468,7 @@ run_flight :: proc(w: ^World, i: int) {
 			if len(w.ring) == 0 { post(w, op.user, io.NO_BUFFERS); retire(w, f); return }
 			id := w.ring[0]
 			from := int(w.pieces[id].at) if w.f.dense else 0
-			n := some(w, min(s.arrived - s.read, w.config.buffer_size - from), w.f.cut)
+			n := some(w, min(s.arrived - s.read, w.config.buffer_size - from, op.most if op.most > 0 else max(int)), w.f.cut)
 			// With dense buffers it stays the first one until it is full.
 			full := !w.f.dense || from + n == w.config.buffer_size
 			if full { ordered_remove(&w.ring, 0) }
@@ -479,8 +479,10 @@ run_flight :: proc(w: ^World, i: int) {
 			s.read += n
 			// There is room again for what the client wants to send.
 			look(w, s.client)
-			if chance(&w.c, w.f.end_recv) { post(w, op.user, n, {.Buffer}, id, said); retire(w, f); return }
-			post(w, op.user, n, {.Buffer, .More}, id, said)
+			// For the kernel the end is something that is there, too.
+			rest := io.Flags{.Rest} if s.arrived > s.read || s.ended else {}
+			if op.most > 0 || chance(&w.c, w.f.end_recv) { post(w, op.user, n, {.Buffer} + rest, id, said); retire(w, f); return }
+			post(w, op.user, n, {.Buffer, .More} + rest, id, said)
 			// What happened together with the data can be lost: when that was all of it, nobody looks again. The real one does so with a
 			// reset, and with a shutdown behind a reset.
 			if s.arrived == s.read && (s.reset || s.stopped) && !s.ended && chance(&w.c, w.f.deaf) { s.deaf = true }
@@ -489,12 +491,13 @@ run_flight :: proc(w: ^World, i: int) {
 			res := 0 if !s.reset || s.told else io.RESET
 			if s.reset { s.told = true }
 			// The flag says whether there is a buffer, and not the result. Linux gives none here, and does not promise it.
+			rest := io.Flags{.Rest} if s.ended && !s.reset else {}
 			if len(w.ring) > 0 && !w.f.dense && chance(&w.c, w.f.empty) {
 				id := w.ring[0]
 				ordered_remove(&w.ring, 0)
 				w.owner[id] = .Queue
-				post(w, op.user, res, {.Buffer}, id)
-			} else { post(w, op.user, res) }
+				post(w, op.user, res, {.Buffer} + rest, id)
+			} else { post(w, op.user, res, rest) }
 			retire(w, f)
 		}
 	case .Send:

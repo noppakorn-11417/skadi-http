@@ -17,6 +17,6 @@ listen_shared :: proc(at: net.Endpoint) -> (socket: net.TCP_Socket, err: net.Net
 	linux.setsockopt(linux.Fd(socket), linux.SOL_SOCKET, linux.Socket_Option.REUSEADDR, &yes)
 	linux.setsockopt(linux.Fd(socket), linux.SOL_SOCKET, linux.Socket_Option.REUSEPORT, &yes)
 	net.bind(socket, at) or_return
-	if linux.listen(linux.Fd(socket), 1024) != nil { return socket, net.Listen_Error.Unknown }
+	if linux.listen(linux.Fd(socket), OUTSIDE) != nil { return socket, net.Listen_Error.Unknown }
 	return
 }

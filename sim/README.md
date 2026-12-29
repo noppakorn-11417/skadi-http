@@ -8,7 +8,7 @@ $ ./sim.bin run 1 1000000          # a million worlds: how many go wrong
 $ ./sim.bin tell 4711              # the story of one of them, step by step
 $ ./sim.bin shrink 4711            # the shortest story that ends the same way
 $ ./sim.bin hunt Two_Sends         # how long it takes to find a mistake that is put in
-$ ./sim.bin all 2                  # every small story with up to two changes: a minute. With three it takes a night
+$ ./sim.bin all 2                  # every small story with up to two changes: two minutes. With three it takes a night
 ```
 
 **Everything that is left to chance goes through one door,** `pick` in [world/choices.odin](world/choices.odin), and 0 is always the simplest thing: no delay, nothing cut, nothing lost. So a world is a list of numbers. They come from a seed, or from a list, and a list can be made shorter as long as it still ends badly.
@@ -21,7 +21,7 @@ $ ./sim.bin all 2                  # every small story with up to two changes: a
 
 **TLS is in it too,** all but the cryptography. That only pretends ([crypt/pretended](../crypt/pretended/pretended.odin)): numbers small enough to break, that are right all the same, so that a wrong key, a nonce that comes twice or a secret in memory that goes back is noticed at once. Certificates are renewed in the middle, clients send new keys, wrong bits and half a hello, and come back with tickets ([world/tls.odin](world/tls.odin)).
 
-**The clients judge.** They know every byte that has to come. When a connection ends too early, the server needs a reason. In the end everything has to be back: buffers, memory, descriptors, places.
+**The clients judge.** They know every byte that has to come. When a connection ends too early, the server needs a reason. In the stories about a flood they also count how many others have their turn before them. In the end everything has to be back: buffers, memory, descriptors, places.
 
 | | |
 |---|---|

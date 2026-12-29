@@ -36,15 +36,22 @@ Bug :: enum {
 	Taken_Back_And_Still_Told,        // nobody waits any more, and the kernel goes on to say so
 	Refused_And_Still_Told,           // the kernel has taken the one who writes and refused the one who reads, and goes on to say so to nobody
 	Left_And_Still_Told,              // somebody else has the descriptor, and the kernel goes on to tell us of it
+	Nobody_Asks_For_News,             // a send is done at once, so there is something to tell in each round, and the kernel is never asked
 }
 
 Fd :: struct {
-	watched, writes:   bool,       // the kernel says when something changes: that something came, and that there is room again
-	readable, hup:     bool,       // perhaps something can be read. When this says no, the socket was empty, and the kernel says when
-	                               // that changes, whether a receive is armed or not. `hup`: the end is there too
+	using _: bit_field u8 {
+		watched:  bool | 1,        // the kernel says when something changes: that something came,
+		writes:   bool | 1,        // and that there is room again
+		readable: bool | 1,        // perhaps something can be read. When this says no, the socket was empty, and the kernel says when
+		                           // that changes, whether a receive is armed or not
+		hup:      bool | 1,        // the end is there too
+		reads:    bool | 1,        // a receive is armed, or an accept
+		sends:    bool | 1,        // a send has to wait
+	},
 	queued:            bool,       // it stands in the list of those that can go on
-	reads, sends:      bool,       // a receive is armed, or an accept, and a send has to wait
 	what:              enum u8 { Client, Door, Other },
+	most:              u32,        // that receive takes no more than this, and ends with it. 0: it stays
 	reader, writer:    io.User,
 	using _: struct #raw_union { data: []u8, other: Other },
 }
@@ -68,6 +75,7 @@ Engine :: struct {
 	turn:   [dynamic]i32,          // the same list, while it is gone through
 	done:   [dynamic]io.Completion,
 	at:     int,                   // so many of them have been taken
+	passed: bool,                  // the last time the kernel was not asked
 	free:   [dynamic]u16,          // buffers. The last one that came back is still warm, so it goes first
 	pool:   []u8,
 	size:   int,
@@ -91,7 +99,7 @@ EXISTS      :: -17
 make_engine :: proc(e: ^Engine, pool: []u8, size, stride: int) {
 	for a in ([?]^runtime.Allocator{&e.fds.allocator, &e.work.allocator, &e.turn.allocator, &e.done.allocator, &e.free.allocator, &e.pieces.allocator}) { if a.procedure == nil { a^ = context.allocator } }
 	clear(&e.fds); clear(&e.work); clear(&e.turn); clear(&e.done); clear(&e.free); clear(&e.pieces)
-	e.poll, e.at, e.pool, e.size, e.stride, e.share, e.bug, e.dense, e.filling, e.bell, e.rung = poll_make(), 0, pool, size, stride, 16, .None, false, -1, -1, false
+	e.poll, e.at, e.pool, e.size, e.stride, e.share, e.bug, e.dense, e.filling, e.bell, e.rung, e.passed = poll_make(), 0, pool, size, stride, 16, .None, false, -1, -1, false, false
 	resize(&e.pieces, len(pool) / stride if len(pool) > 0 else 0)
 }
 
@@ -118,7 +126,7 @@ ask :: proc(e: ^Engine, op: io.Op) {
 	case .Accept, .Recv:
 		f := of(e, op.fd)
 		if f.what == .Other { taken_over(e, f) }
-		f.reader, f.reads, f.what = op.user, true, .Door if op.kind == .Accept else .Client
+		f.reader, f.reads, f.most, f.what = op.user, true, u32(op.most), .Door if op.kind == .Accept else .Client
 		if !f.watched { f.readable = true }
 		if f.readable { queue(e, op.fd, f) }
 	case .Send:
@@ -270,10 +278,12 @@ go_on :: proc(e: ^Engine, fd: i32) {
 			post(e, f.reader, io.NO_BUFFERS if got > 0 else got)
 			break
 		}
+		if f.most > 0 { to = to[:min(len(to), int(f.most))] }
 		got := sys_recv(fd, to)
 		if got > 0 {
-			if e.dense { io.filled(&e.pieces[id], got, got == len(to)); if got == len(to) { e.filling = -1 } }
-			post(e, f.reader, got, {.Buffer, .More}, u16(id), at)
+			if full := int(at) + got == e.size; e.dense { io.filled(&e.pieces[id], got, full); if full { e.filling = -1 } }
+			f.reads = f.most == 0
+			post(e, f.reader, got, {.Buffer} + ({.More} if f.reads else {}) + ({.Rest} if got == len(to) else {}), u16(id), at)
 			// Unless the end stands behind it.
 			if got < len(to) && (!f.hup || planted(e, .Short_Read_Hides_The_End)) { empty(e, fd, f) }
 			continue
@@ -323,15 +333,18 @@ happened :: proc(e: ^Engine, fd: i32, in_, out, hup: bool) {
 
 // take gives what has happened, and waits for something to happen, at most so many microseconds. A signal ends the waiting, and so does
 // something that nobody was waiting for: then there is nothing in `done`. `more`: not all of it has fitted into `out`.
+//
+// A send is mostly done at once, and whoever can go on is known. All of that can be told without asking the kernel for news. But not twice in
+// a row: a server that has something to send in each round would never hear of anybody new.
 take :: proc(e: ^Engine, out: []io.Completion, at_most: i64) -> (done: []io.Completion, more: bool) {
 	e.rung = false
-	if e.at == len(e.done) {
-		clear(&e.done)
-		e.at = 0
+	if e.at == len(e.done) { clear(&e.done); e.at = 0 }
+	if len(e.work) > 0 && len(e.done) - e.at < len(out) { work(e) }
+	if there := len(e.done) - e.at; there == 0 || e.passed && there < len(out) && !planted(e, .Nobody_Asks_For_News) {
+		e.passed = false
+		sys_wait(e, at_most if there == 0 else 0)
 		if len(e.work) > 0 { work(e) }
-		sys_wait(e, at_most if len(e.done) == 0 else 0)
-		if len(e.work) > 0 { work(e) }
-	}
+	} else { e.passed = true }
 	n := copy(out, e.done[e.at:])
 	e.at += n
 	return out[:n], e.at < len(e.done)

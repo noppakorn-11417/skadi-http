@@ -43,6 +43,7 @@ Faults :: struct {
 	asks_to_close:  int,
 	stop_at:        i64,
 	settle:         bool,
+	takes:          i64,   // so long a round takes, because there is so much to do in it
 	per_call:       int,   // so much the kernel does or says for one call, and it does not say that there is more. 0: all of it
 	by_ready:       bool,  // the kernel only says that something can be read or written: ready.odin
 	mac:            bool,  // and it does so as macOS does
@@ -520,10 +521,11 @@ round :: proc(w: ^World, who: int) {
 	t.nap = at_most
 	if w.f.by_ready {
 		t.nap = 0
-		t.pending, _ = ready.take(&t.engine, t.got[:how_many(w, len(t.got))], at_most)
+		t.pending, _ = take_ready(w, how_many(w, len(t.got)), at_most)
 		if w.failure != "" { return }
 	} else { pass(w) }
 	if w.failure != "" { return }
+	if w.f.takes > 0 { t.sleeps = w.now + w.f.takes }
 	if len(t.pending) > 0 || len(t.queue) > 0 || len(t.works) > 0 || t.nap == 0 || t.rung { wake(w, t, w.now + lag(w)); return }
 	t.asleep = true
 	if t.nap < loop.LONGEST || w.f.minutes > 0 {
@@ -552,7 +554,7 @@ hear_the_kernel :: proc(w: ^World) {
 		remove_range(&t.queue, 0, len(done))
 		t.rung = false
 	} else {
-		if len(t.pending) == 0 { t.pending, _ = ready.take(&t.engine, t.got[:how_many(w, len(t.got))], 0) }
+		if len(t.pending) == 0 { t.pending, _ = take_ready(w, how_many(w, len(t.got)), 0) }
 		done = t.pending
 		t.pending = nil
 	}
@@ -693,7 +695,7 @@ chaos :: proc(w: ^World) {
 	}
 	w.config.stop_us, w.config.pace = i64(often(c, 0, 0, 30_000, 8_000)), i64(often(c, 0, 0, 5_000, 20_000))
 	w.config.direct_min = often(c, 1, 1, 100, 1 << 30)      // whether a body that stays is copied all the same
-	w.config.calls = often(c, 0, 1)
+	w.config.calls, w.config.piece, w.config.in_a_turn, w.config.rounds, w.config.late_us = often(c, 0, 1), often(c, 0, 7, 40), often(c, 0, 1, 2), often(c, 0, 1), i64(often(c, 0, 1))
 	w.f.tolerance += 2 << w.config.tick        // whatever the server does by the clock is up to one tick late, and sometimes twice
 	if pick(c, 6) == 1 { w.f.stop_at = 1000 + i64(pick(c, 60_000)) }
 	w.f.aborted, w.f.empty, w.f.no_waits = percent(c), percent(c), often(c, 0, 0, 0, 2, 20)

@@ -33,6 +33,7 @@ MSG_NOSIGNAL      :: 0x4000
 MSG_DONTWAIT      :: 0x40
 CLOEXEC           :: 0o2000000
 F_BUFFER, F_MORE  :: 1 << 0, 1 << 1
+F_NOT_EMPTY       :: 1 << 2      // more lies in the socket
 F_BUF_MORE        :: 1 << 4      // the next completion goes on in the same buffer
 DENSE_BUFFERS     :: 2           // IOU_PBUF_RING_INC, since Linux 6.12
 
@@ -143,7 +144,7 @@ ask :: proc(r: ^Ring, op: io.Op) {
 	s.fd, s.user_data = op.fd, transmute(u64)op.user
 	switch op.kind {
 	case .Accept:   s.opcode, s.ioprio, s.op_flags = OP_ACCEPT, MULTISHOT_ACCEPT, CLOEXEC
-	case .Recv:     s.opcode, s.ioprio, s.flags = OP_RECV, MULTISHOT_RECV, BUFFER_SELECT
+	case .Recv:     s.opcode, s.ioprio, s.flags, s.len = OP_RECV, MULTISHOT_RECV if op.most == 0 else 0, BUFFER_SELECT, u32(op.most)
 	case .Send:     s.opcode, s.addr, s.len, s.op_flags = OP_SEND, u64(uintptr(raw_data(op.data))), u32(len(op.data)), MSG_NOSIGNAL | (MSG_DONTWAIT if op.now else 0)
 	case .Unread:   s.opcode, s.len, s.op_flags = OP_RECV, 0x7fffffff, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT     // it only counts
 	case .Untaken:  s.opcode, s.off = OP_ASK_SOCKET, UNTAKEN
@@ -186,6 +187,7 @@ take :: proc(r: ^Ring, out: []io.Completion, at_most: i64) -> (done: []io.Comple
 		got += 1
 		x^ = {user = transmute(io.User)c.user_data, res = c.res, buffer = u16(flags >> 16)}
 		if flags & F_MORE != 0 { x.flags += {.More} }
+		if flags & F_NOT_EMPTY != 0 && x.user.kind == .Recv { x.flags += {.Rest} }
 		switch {
 		case flags & F_BUFFER == 0:
 		case !r.dense: x.flags += {.Buffer}

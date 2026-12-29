@@ -5,7 +5,7 @@ import "core:fmt"
 import "core:strings"
 import io "../../io"
 
-Ask     :: struct { kind: io.Kind, name: u32, size: int, target: io.Kind, of: u32, now, both, out, stays: bool }   // the server wants something
+Ask     :: struct { kind: io.Kind, name: u32, size, most: int, target: io.Kind, of: u32, now, both, out, stays: bool }   // the server wants something
 Write   :: struct { size: int }                                                       // the client sends
 End     :: struct {}                                                                  // and sends nothing more
 Break   :: struct {}                                                                  // it is gone, with a reset
@@ -26,6 +26,9 @@ End_Kind :: enum { Open, End, Reset }
 
 RECV :: Ask{kind = .Recv, name = 1}
 AGAIN :: Ask{kind = .Recv, name = 2}
+PIECE   :: Ask{kind = .Recv, name = 1, most = 4}        // of so many bytes
+PIECE_2 :: Ask{kind = .Recv, name = 2, most = 4}
+PIECE_3 :: Ask{kind = .Recv, name = 3, most = 4}
 STOP :: Ask{kind = .Cancel, name = 1, target = .Recv, of = 1}
 ALL_OF_IT :: Ask{kind = .Cancel, name = 2}
 ACCEPT :: Ask{kind = .Accept, name = 1}
@@ -48,6 +51,14 @@ ALL := []Script {
 	{name = "again after the end",           steps = {Buffers{4}, End{}, RECV, Quiet{}, AGAIN, Quiet{}}},
 	{name = "no buffer",                     steps = {RECV, Quiet{}, Write{5}, Quiet{}}},
 	{name = "more than the buffers",         steps = {Buffers{2}, Write{150}, RECV, Quiet{}, Buffers{1}, AGAIN, Quiet{}}},
+	{name = "piece by piece",                steps = {Buffers{4}, Write{10}, Quiet{}, PIECE, Quiet{}, PIECE_2, Quiet{}, PIECE_3, Quiet{}}},
+	{name = "a piece that is all",           steps = {Buffers{4}, Write{4}, Quiet{}, PIECE, Quiet{}, PIECE_2, Quiet{}, Write{1}, Quiet{}}},
+	{name = "a piece, and nothing is there", steps = {Buffers{4}, PIECE, Quiet{}, Write{10}, Quiet{}, AGAIN, Quiet{}}},
+	{name = "a piece, and no buffer",        steps = {PIECE, Quiet{}, Write{10}, Quiet{}, Buffers{1}, PIECE_2, Quiet{}}},
+	{name = "a piece, and the end after it", steps = {Buffers{4}, Write{6}, End{}, Quiet{}, PIECE, Quiet{}, PIECE_2, Quiet{}, PIECE_3, Quiet{}}},
+	{name = "a piece after a reset",         steps = {Buffers{4}, Write{10}, Quiet{}, Break{}, Quiet{}, PIECE, Quiet{}, PIECE_2, Quiet{}}},
+	{name = "cancel a piece",                steps = {Buffers{4}, PIECE, Quiet{}, STOP, Quiet{}, Write{5}, Quiet{}, AGAIN, Quiet{}}},
+	{name = "pieces from two buffers",       steps = {Buffers{2}, Write{100}, Quiet{}, Ask{kind = .Recv, name = 1, most = 40}, Quiet{}, Ask{kind = .Recv, name = 2, most = 40}, Quiet{}, AGAIN, Quiet{}}},
 	{name = "reset, nothing before",         steps = {Buffers{4}, RECV, Quiet{}, Break{}, Quiet{}}},
 	{name = "reset after data",              steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Quiet{}, Break{}, Quiet{}}},
 	{name = "reset right after data",        steps = {Buffers{4}, RECV, Quiet{}, Write{5}, Break{}, Quiet{}}, times = 2000},
@@ -152,7 +163,7 @@ write_down :: proc(line: ^strings.Builder, c: io.Completion) {
 				for r in last[len(name):] { if r < '0' || r > '9' { break }; n = n * 10 + int(r - '0') }
 				resize(&line.buf, from)
 				fmt.sbprintf(line, "%s%d bytes", name, n + res)
-				if .More not_in c.flags { strings.write_string(line, ", ended") }
+				if .More not_in c.flags { strings.write_string(line, ended(c)) }
 				return
 			}
 		}
@@ -164,8 +175,11 @@ write_down :: proc(line: ^strings.Builder, c: io.Completion) {
 	case c.user.kind == .Send && res > 0: fmt.sbprintf(line, "%staken", name)
 	case: fmt.sbprintf(line, "%s%d", name, res)
 	}
-	if (c.user.kind == .Recv || c.user.kind == .Accept) && .More not_in c.flags { strings.write_string(line, ", ended") }
+	if (c.user.kind == .Recv || c.user.kind == .Accept) && .More not_in c.flags { strings.write_string(line, ended(c)) }
 }
+
+@(private)
+ended :: proc(c: io.Completion) -> string { return ", ended, more is there" if .Rest in c.flags else ", ended" }
 
 // How much goes into a kernel until nothing fits any more is no question here.
 read_name :: proc(n: int, end: End_Kind, filled := false) -> string { return fmt.tprintf("; [client has some, %v]", end) if filled else fmt.tprintf("; [client has %d, %v]", n, end) }

@@ -74,6 +74,13 @@ ask_ready :: proc(w: ^World, op: io.Op) {
 	ready.ask(&w.engine, op)
 }
 
+// take_ready is one call of the engine, in which nobody may get so much that the others wait for long.
+take_ready :: proc(w: ^World, most: int, at_most: i64) -> (done: []io.Completion, more: bool) {
+	for &s in w.socks { if s.side == w.t.number { s.reads = 0 } }
+	w.accepts = {}
+	return ready.take(&w.engine, w.got[:most], at_most)
+}
+
 // pass lets a little time go by, as every call to the kernel does. The other threads run meanwhile. Sometimes it is no time at all, and what
 // would happen at this moment has not happened yet.
 pass :: proc(w: ^World) {
@@ -207,8 +214,6 @@ ready_wait :: proc(e: ^ready.Engine, at_most: i64) {
 	w := here
 	t := w.t
 	if len(e.turn) > 0 { fail(w, "a list of %d descriptors is gone through, and stays", len(e.turn)); return }
-	for &s in w.socks { if s.side == t.number { s.reads = 0 } }
-	t.accepts = {}
 	pass(w)
 	if w.failure != "" { return }
 	// Whoever has rung ends the sleep, whether there is something else or not.

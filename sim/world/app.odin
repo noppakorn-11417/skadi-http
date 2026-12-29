@@ -37,6 +37,7 @@ app :: proc(q: ^core.Request, r: ^core.Response) {
 		// The number of a request says whose it is.
 		if id := number(rest[at + 1:]); id >= 0 && id / 16 < len(w.clients) {
 			if c := &w.clients[id / 16]; q.door != c.door || q.tls != (c.tls != nil) { fail(w, "the handler is told that client %d came to door %d, with TLS: %v", id / 16, q.door, q.tls) }
+			has_its_turn(w, id / 16)
 		}
 	}
 	// Whoever is called may answer somebody else, too. That is one of this server, or of another thread.
@@ -59,6 +60,18 @@ app :: proc(q: ^core.Request, r: ^core.Response) {
 			r.fill = proc(from: rawptr, at: int, to: []u8) { copy(to, ([^]u8)(from)[at:][:len(to)]) }
 		}
 	case: r.status = 404
+	}
+}
+
+// has_its_turn: a request is answered, and all the others whose requests are there wait for longer.
+@(private)
+has_its_turn :: proc(w: ^World, who: int) {
+	w.clients[who].called += 1
+	w.clients[who].passed = 0
+	for &c, i in w.clients {
+		if c.fair == 0 || i == who || c.state != .Talking || c.called == len(c.wants) || w.socks[c.sock].arrived < c.wants[c.called].end { continue }
+		c.passed += 1
+		if c.passed > c.fair { fail(w, "the request of client %d is there, and %d others are answered before it", i, c.passed); return }
 	}
 }
 

@@ -78,6 +78,9 @@ Client :: struct {
 	status:    int,
 	last:      bool,
 	// for the judge
+	fair:      int,         // when its request is there, so many of others may be answered before it. 0: nobody counts
+	called:    int,         // so many of its requests the handler has seen
+	passed:    int,         // and since the next one is there so many of others
 	moved_at:  i64,         // when bytes came last, or began to wait
 	worst:     i64,         // the longest time that bytes waited for this client
 	// with TLS

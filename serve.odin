@@ -204,10 +204,15 @@ give_away :: proc(fd: i32, door: int, head, rest: []u8) {
 	s.config.leaves(&m.loop, net.TCP_Socket(fd), door, head, rest)
 }
 
+// So many may wait outside of a door: as many as the system lets, and on Linux that is 4096 when nobody has changed it. For whoever finds no
+// place there, a second goes by until his system asks again.
+@(private)
+OUTSIDE :: 65535
+
 // listen opens a door.
 @(private)
 listen :: proc(d: Door, ring: bool, shares := false) -> (socket: net.TCP_Socket, err: Error) {
-	listen_tcp := listen_shared if shares else proc(at: net.Endpoint) -> (net.TCP_Socket, net.Network_Error) { return net.listen_tcp(at, 1024) }
+	listen_tcp := listen_shared if shares else proc(at: net.Endpoint) -> (net.TCP_Socket, net.Network_Error) { return net.listen_tcp(at, OUTSIDE) }
 	if d.socket > 0 { socket = net.TCP_Socket(d.socket) } else {
 		at := net.Endpoint{net.IP6_Any, d.port if d.port > 0 else 0 if d.port < 0 else 8080 if d.tls == nil else 8443}
 		if d.address != "" {

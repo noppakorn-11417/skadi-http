@@ -39,6 +39,14 @@ Bug :: enum {
 	Buffer_Given_And_Used,            // what has not been looked at stays in the buffer of the kernel, and that goes back
 	No_Receive_After_No_Buffers,      // the receive ended because there was no buffer
 	Hungry_Forgotten,                 // the same, and whoever stands in the line for one is called only when something else happens
+	Little_Behind_Much,               // one short request stands behind thousands who never stop sending
+	Much_Is_Never_Called,             // the other way round: there is always somebody who wants little
+	The_Last_Is_The_Last,             // more come than anybody can answer, and each waits until all before him have had their turn
+	The_First_Is_The_Last,            // the other way round: whoever comes later goes first, each time
+	As_Many_As_It_Likes,              // others stand in the line, and one gets all of its requests answered in one go
+	Called_For_A_Buffer_Only,         // it stood there with requests that nobody had looked at yet
+	Gone_From_The_Line,               // the same, and because the client has said everything it is closed
+	Blamed_In_The_Line,               // the same, and it is taken for silent
 	No_Receive_After_Its_End,         // it ended together with data, without saying why
 	No_Receive_After_A_Pause,         // too much was waiting, then it was not
 	Two_Receives,                     // a canceled receive still has data, and another one is armed already
@@ -142,7 +150,11 @@ Config :: struct {
 	leaves:      proc(fd: i32, door: int, head, rest: []u8),       // whoever goes on with it. The two texts belong together, and are gone after this
 	slots:       int,     // connections at once
 	buffers:     int,     // receive buffers, shared by all. A power of two
-	calls:       int,     // so many who have got none may ask again in a round. 0: as many as may find 4 KB each
+	piece:       int,     // when many stand in the line, one receive takes no more than this. 0: 4 KB
+	in_a_turn:   int,     // and so many requests are answered before the next one has his turn. 0: 16
+	calls:       int,     // so many from the line have their turn in a round. 0: as many as may find such a piece each
+	rounds:      int,     // so many may go by until everybody has had his turn. The fewer stand there, the more each one gets. 0: 128
+	late_us:     i64,     // when the first one has stood there for so long, every second turn is for whoever came last. 0: 100 ms
 	buffer_size: int,
 	head_max:    int,     // at most 16 KB
 	body_max:    int,
@@ -180,8 +192,8 @@ Conn :: struct {
 	paused:  bool,
 	waiting: bool,               // the answer comes later
 	going:   bool,               // the next request is for somebody else, and he gets the connection as soon as nothing is on its way
-	hungry:  bool,               // no buffer was free, and it stands in the line for one
-	called:  bool,               // it has stood there, and has just asked again
+	hungry:  bool,               // it stands in the line: no buffer was free, or it has had its turn and there is more in `input`
+	called:  bool,               // it has stood there, and this is its turn
 	stale:   bool,               // more was sent since the kernel was asked what is not taken, so its answer says nothing any more
 	headless: bool,              // only the head of the answer is wanted
 	still:   bool,               // the long body lies where it is, and is sent from there
@@ -189,6 +201,7 @@ Conn :: struct {
 	door:    u16,                // the one it came through
 	turn:    u32,                // so many answers have come later
 	sent:    u32,                // so much of `out` the kernel has taken
+	had:     u32,                // so much has come since its socket was empty
 	big:     struct { fill: Fill, from: rawptr, at, left: int },
 	reader:  h1.Reader,          // a request that is not whole
 	input:   buf.Buf,                // what nobody has looked at yet, because the answers before it are not done
@@ -220,7 +233,9 @@ Server :: struct {
 	soon:         due.Table,     // when each of them has to be looked at, or earlier
 	free:         [dynamic]u32,
 	pool:         []u8,
-	hungry:       [2]queue.Queue(Hungry), // the line, and in front of it those who were called and still got nothing
+	hungry:       [Line]queue.Queue(Hungry),
+	paid:         [Line]int,     // for what each of them has had, see PRICE
+	last_first:   bool,          // the turn after this one is for whoever came last
 	ops:          [dynamic]io.Op,
 	now:          i64,
 	date:         string,        // for the answers, when somebody keeps it up to date
@@ -238,9 +253,19 @@ Server :: struct {
 	request:      Request,       // the one that is being answered. All connections share it
 }
 
-// Hungry is a connection that has got no buffer.
+// Hungry is a connection that stands in the line, and since when.
 @(private)
-Hungry :: struct { slot, gen: u32 }
+Hungry :: struct { slot, gen: u32, at: i64 }
+
+// There are three lines. A client wants much when more has come from him at once than a head may be long, or when he has had his turn and
+// still has requests. But not when his body is nearly there: with a little more he is done.
+@(private)
+Line :: enum { New, Some, Much }       // nobody has heard anything from him, a part of what may be one head, much
+
+// Each line pays for what it takes, and whichever has paid the least comes next. So of eight pieces five are for New, two for Some and one
+// for Much. One who asks for one thing has his answer also when thousands never stop sending, and a flood of short requests keeps no long
+// body out.
+@(private, rodata) PRICE := [Line]int{.New = 2, .Some = 5, .Much = 10}
 
 // What we speak behind TLS, the best one first.
 @(private, rodata) PROTOCOLS := []string{"http/1.1"}
@@ -249,6 +274,11 @@ Hungry :: struct { slot, gen: u32 }
 make_server :: proc(s: ^Server, config: Config, memory: runtime.Allocator, names: ^head.Names, tables: head.Tables) -> bool {
 	s^ = {config = config, memory = memory}
 	if s.direct_min <= 0 { s.direct_min = 16 << 10 }       // a send costs more than copying a short body
+	if s.piece <= 0 { s.piece = 4 << 10 }
+	if s.in_a_turn <= 0 { s.in_a_turn = 16 }
+	if s.calls <= 0 { s.calls = max(s.buffers * s.buffer_size / s.piece, s.buffers, 1) }
+	if s.rounds <= 0 { s.rounds = 128 }
+	if s.late_us <= 0 { s.late_us = 100_000 }
 	make_scratch(&s.scratch, 64 << 10, context.allocator)
 	h1.make_common(&s.http, names, tables, make([]h1.Memo, s.memo), s.head_max, s.body_max, s.extra_max)
 	s.http.bug, s.http.takes, s.http.loose = s.h1_bug, s.takes, s.loose
@@ -308,21 +338,72 @@ step :: proc(s: ^Server, now: i64, done: []io.Completion) {
 	times(s)
 }
 
-// call_the_hungry lets those ask again who have got no buffer. By now all buffers are free. But so are the hands of everybody who waits for
-// one, and when thousands ask at the same time all but a few ask in vain, round after round. So they stand in a line, and only so many come
-// as may find something: with 4 KB for each.
+// call_the_hungry lets those go on who stand in the line. By now all buffers are free. But so are the hands of everybody who waits for
+// one, and when thousands ask at the same time all but a few ask in vain, round after round. So only so many come as may find something.
 @(private)
 call_the_hungry :: proc(s: ^Server) {
-	for left := s.calls if s.calls > 0 else max(s.buffers * s.buffer_size / 4096, s.buffers); left > 0; {
-		x, some := queue.pop_front_safe(&s.hungry[1])
-		if !some { x = queue.pop_front_safe(&s.hungry[0]) or_break }
+	for left := s.calls; left > 0; {
+		x, line := next_in_line(s) or_break
 		c := &s.conns[x.slot]
 		if !c.hungry || gen_of(s, c) != x.gen { continue }
 		c.hungry, c.called = false, true
-		reading(s, c)
-		left -= 1
+		takes := piece_of(s, c)
+		pieces := ((takes if takes > 0 else s.buffer_size) + s.piece - 1) / s.piece
+		left -= pieces
+		s.paid[line] += pieces * PRICE[line]
+		if planted(s, .Called_For_A_Buffer_Only) { reading(s, c) } else { advance(s, c) }
 	}
 }
+
+// next_in_line is who has the next turn. In each line that is the first one, as long as he has not stood there for long. After that every second
+// one of those who are new is the one who came last: when more come than anybody can answer, those who came first have mostly given up by the
+// time that it is their turn, and with one after the other nobody at all would have his answer in time.
+@(private)
+next_in_line :: proc(s: ^Server) -> (x: Hungry, line: Line, ok: bool) {
+	least := max(int)
+	for &q, l in s.hungry { if queue.len(q) > 0 && s.paid[l] < least { least, line, ok = s.paid[l], l, true; if planted(s, .Much_Is_Never_Called) { break } } }
+	if !ok { return }
+	// Nobody saves anything while his line is empty.
+	for &q, l in s.hungry { if queue.len(q) == 0 { s.paid[l] = max(s.paid[l], least) } }
+	q := &s.hungry[line]
+	if line == .New && s.now - queue.front(q).at >= s.late_us && !planted(s, .The_Last_Is_The_Last) {
+		s.last_first = !s.last_first || planted(s, .The_First_Is_The_Last)
+		if s.last_first { return queue.pop_back(q), line, true }
+	}
+	return queue.pop_front(q), line, true
+}
+
+// stand puts somebody into the line, until his turn comes. Whoever has had it and got nothing is the first one there.
+@(private)
+stand :: proc(s: ^Server, c: ^Conn) {
+	line := Line.New if c.had == 0 || planted(s, .Little_Behind_Much) else .Much if wants_much(s, c) else .Some
+	x := Hungry{user(s, c, .None).slot, gen_of(s, c), s.now}
+	if c.called { queue.push_front(&s.hungry[line], x) } else { queue.push_back(&s.hungry[line], x) }
+	c.hungry, c.called = true, false
+}
+
+@(private)
+wants_much :: proc(s: ^Server, c: ^Conn) -> bool {
+	missing := h1.is_missing(&c.reader)
+	return int(c.had) >= s.head_max && (missing == 0 || missing > s.head_max)
+}
+
+// share is how many pieces one gets when it is his turn, and how many times `in_a_turn` requests. That is at most a buffer. A turn costs a call
+// to the kernel, so it is only shorter when many wait for theirs.
+@(private)
+share :: proc(s: ^Server) -> int { return clamp(s.rounds * s.calls / max(hungry_ones(s), 1), 1, max(s.buffer_size / s.piece, 1)) }
+
+// piece_of is how much somebody reads then. 0: as much as there is, and the receive stays. Of a body that is always a whole buffer, because it
+// is only copied.
+@(private)
+piece_of :: proc(s: ^Server, c: ^Conn) -> int {
+	piece := s.piece * share(s)
+	return 0 if piece >= s.buffer_size else s.buffer_size if h1.has_come(&c.reader) > 0 else piece
+}
+
+// has_to_wait: there is something to answer, and it is not its turn.
+@(private)
+has_to_wait :: proc(c: ^Conn) -> bool { return c.hungry && c.input.len > 0 }
 
 // answer is for a request whose handler has said that the answer comes later. When its client has gone meanwhile, or it was answered
 // already, nothing happens.
@@ -349,7 +430,7 @@ is_over :: proc(s: ^Server) -> bool { return s.stopping && s.live == 0 }
 // next_time is when the server has to be asked again, even if nothing happens.
 next_time :: proc(s: ^Server) -> i64 { return due.next(&s.soon) if hungry_ones(s) == 0 || planted(s, .Hungry_Forgotten) else 0 }
 
-hungry_ones :: proc(s: ^Server) -> int { return queue.len(s.hungry[0]) + queue.len(s.hungry[1]) }
+hungry_ones :: proc(s: ^Server) -> int { return queue.len(s.hungry[.New]) + queue.len(s.hungry[.Some]) + queue.len(s.hungry[.Much]) }
 
 @(private)
 gen_of :: proc(s: ^Server, c: ^Conn) -> u32 { return c.gen & (1 if planted(s, .Generation_Of_One_Bit) else 0xffffff) }
@@ -396,12 +477,11 @@ completed :: proc(s: ^Server, c: ^Conn, done: io.Completion) {
 		wanted := c.state == .Open && !c.last
 		switch {
 		case done.res > 0:
+			c.had = min(c.had + u32(done.res), 1 << 30) if .Rest in done.flags else 0
 			c.unread -= int(done.res)
 			if wanted { arrive(s, c, buffer_of(s, done.buffer)[done.at:][:done.res]) }
 		case done.res == 0: c.eof = true
-		case done.res == io.NO_BUFFERS:
-			c.hungry = true
-			queue.push_back(&s.hungry[1 if c.called else 0], Hungry{done.user.slot, done.user.gen})
+		case done.res == io.NO_BUFFERS: stand(s, c)
 		case done.res == io.CANCELED:
 		case done.res == io.INTERRUPTED: if planted(s, .Interrupted_Is_Dead) { c.dead = true }
 		case: c.dead = true
@@ -546,14 +626,21 @@ waiting_out :: proc(c: ^Conn) -> int { return int(c.out.len - c.sent) + int(c.ne
 
 // ready says whether the next request may be looked at. Its answer has to come after all the others.
 @(private)
-ready :: proc(s: ^Server, c: ^Conn) -> bool { return c.state == .Open && !c.last && !c.dead && !c.waiting && !c.going && c.big.left == 0 && waiting_out(c) < s.out_max }
+ready :: proc(s: ^Server, c: ^Conn) -> bool { return c.state == .Open && !c.last && !c.dead && !c.waiting && !c.going && !c.hungry && c.big.left == 0 && waiting_out(c) < s.out_max }
 
-// requests reads as many as may be answered now. The time for one that is not whole begins with its first byte.
+// requests reads as many as may be answered now, and not many when others stand in the line. The time for one that is not whole begins with
+// its first byte.
 @(private)
 requests :: proc(s: ^Server, c: ^Conn, data: []u8) -> (used: int) {
 	q := &s.request
 	q.door, q.tls = int(c.door), c.tls != nil
+	left := s.in_a_turn * share(s) if hungry_ones(s) > 0 && !planted(s, .As_Many_As_It_Likes) else max(int)
 	for used < len(data) && ready(s, c) {
+		if left == 0 {
+			c.had, c.called = max(c.had, u32(s.head_max)), false
+			stand(s, c)
+			return
+		}
 		fresh := !h1.begun(&c.reader)
 		n, event := h1.step(&s.http, &c.reader, q, data[used:], s.memory)
 		used += n
@@ -571,6 +658,7 @@ requests :: proc(s: ^Server, c: ^Conn, data: []u8) -> (used: int) {
 			if q.close { c.last = true }
 			handle(s, c, q)
 			h1.done(&c.reader)
+			left -= 1
 			if planted(s, .Pipeline_Stops) { return }
 		case .Away:
 			if c.tls == nil { c.going = true; return }
@@ -709,6 +797,7 @@ advance :: proc(s: ^Server, c: ^Conn) {
 		case !done:
 		case c.last: finish(s, c)
 		case c.going: leave(s, c)
+		case has_to_wait(c) && !planted(s, .Gone_From_The_Line):
 		case c.eof: if !planted(s, .End_Not_Seen) { end(s, c) }
 		case c.input.len == 0: forget(s, c, false)      // nothing to do, but perhaps for a request that is not whole
 		}
@@ -797,7 +886,8 @@ seal :: proc(s: ^Server, c: ^Conn) {
 	c.out, x.out = x.out, c.out
 }
 
-// reading arms the receive when it has ended, and pauses it when too much is waiting.
+// reading arms the receive when it has ended, and pauses it when too much is waiting. As long as somebody stands in the line it is for one
+// piece, and whoever has had one and left something stands there too.
 @(private)
 reading :: proc(s: ^Server, c: ^Conn) {
 	#partial switch c.state {
@@ -815,7 +905,8 @@ reading :: proc(s: ^Server, c: ^Conn) {
 	case: return
 	}
 	if .Recv not_in c.flying && !c.hungry && !c.eof && !c.dead && (!c.paused || planted(s, .Armed_When_Full) && .Cancel not_in c.flying) {
-		append(&s.ops, io.Op{kind = .Recv, fd = c.fd, user = user(s, c, .Recv)})
+		if hungry_ones(s) > 0 && !c.called && c.had > 0 { stand(s, c); return }
+		append(&s.ops, io.Op{kind = .Recv, fd = c.fd, user = user(s, c, .Recv), most = piece_of(s, c)})
 		c.flying += {.Recv}
 		c.armed = s.now
 	}

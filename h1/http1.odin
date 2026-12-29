@@ -213,6 +213,9 @@ stopped :: proc(c: ^Common, r: ^Reader, q: ^Request) -> (status: int) {
 // has_come is how much of the body of a request is there.
 has_come :: #force_inline proc(r: ^Reader) -> int { return len(r.part.body) if r.part != nil else 0 }
 
+// is_missing is how much of it has not come yet. 0: nothing, or it comes in chunks and nobody knows.
+is_missing :: #force_inline proc(r: ^Reader) -> int { return r.part.missing if r.part != nil && r.part.in_body else 0 }
+
 // begun says whether a part of a request is there, so that somebody waits for the rest.
 begun :: #force_inline proc(r: ^Reader) -> bool { return r.part != nil }
 

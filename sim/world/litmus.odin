@@ -58,7 +58,7 @@ answer :: proc(w: ^World, s: script.Script, by_ready := false) -> string {
 			return
 		}
 		for same := 0; same < 8 && w.failure == ""; {
-			got, more := ready.take(&w.engine, w.got[:], 0)
+			got, more := take_ready(w, len(w.got), 0)
 			heard(w, line, last, got)
 			all := len(got) > 0
 			for x in got { all &= x.user.kind == .Wait && .More in x.flags }
@@ -78,7 +78,7 @@ answer :: proc(w: ^World, s: script.Script, by_ready := false) -> string {
 		k := &w.socks[max(who, 0)] if who >= 0 else nil
 		switch v in step {
 		case script.Ask:
-			op := io.Op{kind = v.kind, fd = last, user = {kind = v.kind, slot = v.name}, data = data[:min(v.size, len(data))], now = v.now, both = v.both, out = v.out, stays = v.stays}
+			op := io.Op{kind = v.kind, fd = last, user = {kind = v.kind, slot = v.name}, data = data[:min(v.size, len(data))], most = v.most, now = v.now, both = v.both, out = v.out, stays = v.stays}
 			if v.kind == .Accept || v.target == .Accept { op.fd = LISTENER }
 			if v.target != .None { op.target = {kind = v.target, slot = v.of} }
 			ask(w, op)

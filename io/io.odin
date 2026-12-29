@@ -6,7 +6,7 @@ Kind :: enum u8 {
 	None,
 	Give,       // a receive buffer is free again. This takes effect at once, before the requests that come after it
 	Accept,     // connections: a completion for each, until one comes without More
-	Recv,       // what a client sends, each time in the next free buffer, until a completion comes without More
+	Recv,       // what a client sends, each time in the next free buffer, until a completion comes without More. With `most` it is one time
 	Send,       // as many of the bytes as there is room for. They have to stay where they are until the completion
 	Unread,     // how many bytes have come that nobody has taken. What is taken later is reported later. Or that the client is gone,
 	            // also when something of it still lies there. This may be said only once
@@ -37,13 +37,18 @@ Op :: struct {
 	user:   User,
 	target: User,
 	data:   []u8,
+	most:   int,       // a receive that takes no more bytes than this, and ends with them. 0: it stays, and takes what there is
 	now:    bool,      // a send that does not wait for room: without any it fails with AGAIN
 	both:   bool,
 	out:    bool,
 	stays:  bool,
 }
 
-Flag  :: enum u8 { More, Buffer }
+Flag  :: enum u8 {
+	More,
+	Buffer,
+	Rest,       // a receive has left something, or the end is there. Without it the socket was empty at that moment
+}
 Flags :: bit_set[Flag; u8]
 
 Completion :: struct {

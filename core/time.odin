@@ -79,7 +79,7 @@ time_of :: proc(s: ^Server, c: ^Conn) -> (at: i64, why: Why) {
 		if planted(s, .Idle_Clock_Not_Stopped) { return c.quiet + s.idle_us, .Idle }
 		if .Send in c.flying { return c.moved + s.write_us, .Write }
 		if planted(s, .Second_Answer) && c.input.len == 0 && c.waiting { return c.quiet + s.request_us, .Request }
-		if c.waiting || c.going { return NEVER, .None }
+		if c.waiting || c.going || has_to_wait(c) && !planted(s, .Blamed_In_The_Line) { return NEVER, .None }
 		// When the server ends, a handshake that has begun still goes on: most clients send their request together with the end of it.
 		if shaking(s, c) && !planted(s, .Handshake_Without_A_Limit) { return (max(c.began, s.stopped_at) if s.stopping && c.tls == nil else c.began + s.shake_us), .Idle }
 		if h1.begun(&c.reader) || c.tls != nil && c.tls.partial {

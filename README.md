@@ -37,6 +37,7 @@ main :: proc() {
 - **Answers that come later.** A handler that has to wait takes a ticket, and any thread gives the answer.
 - **The loop is yours as well.** A handler that asks a database lets the loop of its thread call when the answer is there. Nobody blocks, and nothing goes from one thread to another.
 - **Limits for everything a client can do:** a slow request, a slow reader, a head or a body that is too long, a connection that says nothing. A client is only blamed for its own time: before it has to go, the kernel is asked whether something of it lies there unread.
+- **A flood keeps nobody out.** When more comes than a thread can read, whoever has not been heard yet goes first, and one turn is at most a buffer or 128 requests. With 32,768 clients that never stop sending requests, on one processor, half of those who come new have their answer within a millisecond, and nine of ten within a tenth of a second.
 - **An idle connection takes 300 bytes** here, with TLS 1.8 KB, and about 4 KB in the kernel. What connections give back is kept for the next ones, up to about 10 MB for each thread.
 - **It ends in order:** after SIGTERM nobody new comes in, and everybody gets the answer that he waits for. One that was killed can start again at once.
 
@@ -69,6 +70,8 @@ To use it, put the folder next to your program or into a collection, and import 
 The handler runs on the thread that has the connection, so it may not wait for anything that takes long: see below. What it takes from `context.temp_allocator` is gone after its answer, and so is the request. The answer is copied before that. When a handler crashes, the program does.
 
 `serve` runs until SIGINT or SIGTERM. A program that wants to go on uses `start`, `stop` and `wait`. [serve.odin](serve.odin) says what can be set: address, port, threads, limits and times. The system has a limit of its own for how many connections there can be: `ulimit -n`.
+
+**A request can be for somebody else in the program,** such as one that asks for a WebSocket. `takes` hears of each one as soon as its head is there. When it says no, `leaves` gets the whole connection, with everything that was read and not answered. [serve.odin](serve.odin) says how. With `have_besides` such a program says how many connections it has on a thread itself, so that whoever comes next goes where there is room.
 
 **Which kernel?** On Linux 6.12 and newer it takes io_uring where that is allowed, and epoll everywhere else. Docker forbids io_uring by default. With `engine = .Ready` it is always epoll.
 
@@ -157,12 +160,12 @@ A router, middleware, cookies, compression and files from a disk are not planned
 
 ## How it is tested
 
-`./check` runs all of this, in two and a half minutes on an M5, and `./check quick` in two.
+`./check` runs all of this, in three minutes on an M5, and `./check quick` in two and a half.
 
 - **The simulation** ([sim](sim/README.md)) is a kernel, a network, clients, a database and a program that only pretend, with up to three threads. It cuts every read and every write, delays, loses, reorders, refuses memory and lets clients disappear, 20,000 worlds a second. The same seed is the same world on every machine, so whatever goes wrong goes wrong again.
-- **Mistakes that are put in on purpose.** 155 of them, such as a buffer that goes back twice, a clock that is not stopped, or a bell that nobody rings. The simulation finds each, most of them within a hundred worlds. A test that cannot find a mistake is not worth much.
-- **Every way to change 268 small stories** in up to two places: 5 million in a minute and a half.
-- **The pretended kernel is held against the real ones** with 84 questions, such as "a receive waits, five bytes come, then a reset". io_uring, epoll and kqueue have answered them, and the pretended ones know every answer. Each push asks the kernels of GitHub's machines again, and `sim/ask.sh` asks yours.
+- **Mistakes that are put in on purpose.** 174 of them, such as a buffer that goes back twice, a clock that is not stopped, or a bell that nobody rings. The simulation finds each, most of them within a hundred worlds. A test that cannot find a mistake is not worth much.
+- **Every way to change 328 small stories** in up to two places: 7 million in two minutes.
+- **The pretended kernel is held against the real ones** with 92 questions, such as "a receive waits, five bytes come, then a reset". io_uring, epoll and kqueue have answered them, and the pretended ones know every answer. Each push asks the kernels of GitHub's machines again, and `sim/ask.sh` asks yours.
 - **The parser** gets about 100,000 streams of requests, two thirds of them damaged, whole and in pieces of any size. The same bytes have to give the same answer, and a second parser has to agree.
 - **TLS** gets 839 questions that no good client asks, such as a ticket with one wrong bit, a hello that comes byte by byte, or new keys a thousand times in a row. Each has to end as RFC 9846 says.
 - **Its clients are real ones:** curl, OpenSSL 3 and 4, GnuTLS, NSS (which is in Firefox), Go, Node, Java, Python, and the one in Odin's core. `test/clients/run.sh` lets all that are on a machine talk to both sides.

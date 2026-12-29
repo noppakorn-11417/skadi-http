@@ -8,4 +8,4 @@ import "core:net"
 SHARES_PORTS :: false
 
 @(private)
-listen_shared :: proc(at: net.Endpoint) -> (net.TCP_Socket, net.Network_Error) { return net.listen_tcp(at, 1024) }
+listen_shared :: proc(at: net.Endpoint) -> (net.TCP_Socket, net.Network_Error) { return net.listen_tcp(at, OUTSIDE) }

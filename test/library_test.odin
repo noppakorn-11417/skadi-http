@@ -162,6 +162,52 @@ nobody_has_clearly_more_than_the_others :: proc(t: ^testing.T) {
 	testing.fail_now(t, "somebody still counts for a thread after he has gone")
 }
 
+answered, before_him: int
+held, gate: sync.Sema
+
+// Forty clients have sent thousands of requests, all of them are there before the thread looks, and nobody takes an answer. Then somebody
+// comes who asks for one thing. How long that takes depends on the machine, but not how many of the others are answered before him.
+@(test)
+a_flood_keeps_nobody_out :: proc(t: ^testing.T) {
+	ONE, MANY :: "GET / HTTP/1.1\r\nhost: a\r\n\r\n", 3000
+	flood := strings.repeat(ONE, MANY, context.temp_allocator)
+	for engine in ([]skadi.Engine{.Ready, .Ring}) {
+		s: skadi.Server
+		answered, before_him = 0, -1
+		if skadi.start(&s, {address = "127.0.0.1", port = -1, threads = 1, engine = engine, handler = proc(q: ^skadi.Request, r: ^skadi.Response) {
+			switch skadi.path(q) {
+			case "/":    answered += 1
+			case "/one": before_him = answered
+			case "/hold": sync.sema_post(&held); sync.sema_wait(&gate)
+			}
+			skadi.text(r, "hello")
+		}}) == .No_Ring { continue }
+		holds := connect(t, &s)
+		net.send_tcp(holds, transmute([]u8)string("GET /hold HTTP/1.1\r\nhost: a\r\n\r\n"))
+		sync.sema_wait(&held)
+		others: [40]net.TCP_Socket
+		for &c in others {
+			c = connect(t, &s)
+			net.set_blocking(c, false)
+			for rest := transmute([]u8)flood; len(rest) > 0; {
+				n, err := net.send_tcp(c, rest)
+				if n <= 0 || err != nil { break }
+				rest = rest[n:]
+			}
+		}
+		him := connect(t, &s)
+		net.send_tcp(him, transmute([]u8)string("GET /one HTTP/1.1\r\nhost: a\r\n\r\n"))
+		sync.sema_post(&gate)
+		buffer: [512]u8
+		n, _ := net.recv_tcp(him, buffer[:])
+		testing.expectf(t, strings.has_prefix(string(buffer[:max(n, 0)]), "HTTP/1.1 200 OK"), "with %v he hears %q", engine, string(buffer[:max(n, 0)]))
+		testing.expectf(t, before_him >= 0 && before_him < 20_000, "with %v %d requests of the others are answered before his", engine, before_him)
+		for c in others { net.close(c) }
+		net.close(him); net.close(holds)
+		finish(&s)
+	}
+}
+
 // When the server ends, everybody gets the answer that he waits for, and nobody new comes in.
 @(test)
 the_end :: proc(t: ^testing.T) {
