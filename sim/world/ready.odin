@@ -99,7 +99,7 @@ state :: proc(w: ^World, what: int) -> (in_, out, hup: bool) {
 // state_of_a_client is the same for the descriptor of a client or of a door. There the end of what comes is asked for as well.
 @(private)
 state_of_a_client :: proc(w: ^World, fd: int) -> (in_, out, hup: bool) {
-	if fd > LISTENER - MOST_DOORS { return len(w.backlogs[LISTENER - fd]) > 0, false, false }
+	if fd > LISTENER - MOST_SOCKETS { return len(w.backlogs[LISTENER - fd]) > 0, false, false }
 	s := &w.socks[w.fds[fd]]
 	in_, out, _ = state(w, w.fds[fd])
 	return in_, out, s.ended || s.reset || s.stopped
@@ -128,7 +128,7 @@ ready_watch :: proc(fd: i32) {
 	pass(w)
 	if w.failure != "" { return }
 	x := &w.watches[fd]
-	if fd <= LISTENER - MOST_DOORS && w.fds[fd] == NOBODY { fail(w, "the kernel is to watch descriptor %d, which is closed", fd); return }
+	if fd <= LISTENER - MOST_SOCKETS && w.fds[fd] == NOBODY { fail(w, "the kernel is to watch descriptor %d, which is closed", fd); return }
 	if x.on { fail(w, "the kernel is to watch descriptor %d a second time", fd); return }
 	x.on = true
 	has_news(w, int(fd))
@@ -247,7 +247,7 @@ ready_wait :: proc(e: ^ready.Engine, at_most: i64) {
 		out &&= x.writes
 		if apart { in_ &&= x.news; out &&= x.room; hup &&= x.news || x.writes }
 		x.news, x.room = false, false
-		if !(in_ || out || hup) { if !chance(&w.c, w.f.idle_talk) { continue }; in_ = true; if fd <= LISTENER - MOST_DOORS { w.socks[w.fds[fd]].empty = false } }
+		if !(in_ || out || hup) { if !chance(&w.c, w.f.idle_talk) { continue }; in_ = true; if fd <= LISTENER - MOST_SOCKETS { w.socks[w.fds[fd]].empty = false } }
 		told += 1
 		if w.telling { tell(w, "kernel  descriptor %d:%s%s%s", fd, " something to read" if in_ else "", " room to write" if out else "", " the end" if hup else "") }
 		ready.happened(e, i32(fd), in_, out, hup)

@@ -145,16 +145,18 @@ answers_that_come_later :: proc(t: ^testing.T) {
 	}
 }
 
-// A new connection goes to the thread that has the fewest.
+// A new connection stays with the thread that has let it in, but when that one has an eighth more than another one, that one gets it.
 @(test)
-nobody_has_more_than_the_others :: proc(t: ^testing.T) {
+nobody_has_clearly_more_than_the_others :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()      // the one of the tests is for a single thread
 	s: skadi.Server
 	begin(t, &s, threads = 4)
 	defer finish(&s)
 	clients: [80]net.TCP_Socket
 	for &c in clients { c = connect(t, &s); net.send_tcp(c, transmute([]u8)string("GET / HTTP/1.1\r\nHost: a\r\n\r\n")); buffer: [512]u8; net.recv_tcp(c, buffer[:]) }
-	for &x, i in s.crew.members { load := sync.atomic_load(&x.load); testing.expectf(t, load == 20, "thread %d has %d of 80", i, load) }
+	least, most := 80, 0
+	for &x in s.crew.members { load := sync.atomic_load(&x.load); least, most = min(least, load), max(most, load) }
+	testing.expectf(t, most <= least + least / 8 + 1, "one thread has %d of 80, and another one %d", most, least)
 	for c in clients { net.close(c) }
 	for _ in 0 ..< 200 { left := 0; for &x in s.crew.members { left += sync.atomic_load(&x.load) }; if left == 0 { return }; time.sleep(5 * time.Millisecond) }
 	testing.fail_now(t, "somebody still counts for a thread after he has gone")

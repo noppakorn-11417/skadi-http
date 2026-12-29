@@ -136,7 +136,7 @@ use_line :: proc(w: ^World, id: int) {
 }
 
 // These numbers nobody ever has: so many clients and lines there are not.
-@(private) NOBODYS :: i32(LISTENER - MOST_DOORS)
+@(private) NOBODYS :: i32(LISTENER - MOST_SOCKETS)
 
 // do_anything is on a thread, from inside of a call.
 do_anything :: proc(w: ^World) {

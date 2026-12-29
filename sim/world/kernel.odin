@@ -14,7 +14,7 @@ Event_Kind :: enum u8 { Run, Wake, Connect, To_Server, End_To_Server, Reset_To_S
 Event :: struct { at: i64, order: u32, kind: Event_Kind, who: i32, n: i32 }
 
 FDS      :: 64
-LISTENER :: FDS - 1             // of the first door. The second one is below it
+LISTENER :: FDS - 1             // the first socket of the first door. The others are below it
 FIRST_FD :: 0                   // a descriptor like any other
 NOBODY   :: -1
 LINES    :: 1 << 20             // what is this large in `fds` is a line, and not a client: see lines.odin
@@ -293,7 +293,7 @@ judge_the_handshake :: proc(w: ^World, s: ^Socket) {
 }
 
 // has_descriptor: a cancel with a target finds it by its name, also when the descriptor is closed already.
-has_descriptor :: proc(op: io.Op) -> bool { return op.fd <= LISTENER - MOST_DOORS && !((op.kind == .Cancel || op.kind == .Unwait) && op.target != {}) }
+has_descriptor :: proc(op: io.Op) -> bool { return op.fd <= LISTENER - MOST_SOCKETS && !((op.kind == .Cancel || op.kind == .Unwait) && op.target != {}) }
 
 // is_paused: more of this client is there than anybody wants now, and as long as it is not read the kernel does not say what comes behind it.
 is_paused :: proc(w: ^World, fd: i32) -> bool {
@@ -406,7 +406,7 @@ some :: proc(w: ^World, n, percent: int) -> int {
 // has to say who has kept a client out.
 free_fd :: proc(w: ^World, for_a_line := false) -> int {
 	first, clients := -1, 0
-	for x, n in w.fds[:LISTENER - MOST_DOORS + 1] {
+	for x, n in w.fds[:LISTENER - MOST_SOCKETS + 1] {
 		if x == NOBODY { if first < 0 { first = n } } else if x < LINES { clients += 1 }
 	}
 	return first if for_a_line || clients < w.f.descriptors else -1

@@ -52,6 +52,7 @@ Faults :: struct {
 	threads:        int,
 	behind:         int,   // this thread hears everything a little later. 0: nobody, and the first one never does
 	doors:          int,
+	sockets:        int,            // for each door, each on another thread
 	database:       bool,  // each thread has a connection to one, and some of the answers come from there
 	breaks:         int,   // percent of the answers of the database after which its connection is gone
 	no_waits:       int,   // percent of the waits that the kernel refuses
@@ -65,6 +66,7 @@ Faults :: struct {
 
 MOST_THREADS :: 3
 MOST_DOORS   :: 2
+MOST_SOCKETS :: 3 * MOST_DOORS      // of all doors together
 
 // Side is one thread of the server, and what the kernel has for this one alone.
 Side :: struct {
@@ -97,7 +99,7 @@ Side :: struct {
 	engine:    ready.Engine,
 	watches:   [FDS]Watch,
 	listens:   [FDS]Listen,
-	accepts:   [MOST_DOORS]int, // so many since it has asked for news
+	accepts:   [MOST_SOCKETS]int, // so many since it has asked for news
 	got:       [64]io.Completion,
 	pending:   []io.Completion, // what the last call has given
 }
@@ -128,7 +130,7 @@ World :: struct {
 	stalled:    bool,         // a thread has not run for a while, and from then on nobody can say what was late
 	flights:    [dynamic]Flight,
 	fds:        [FDS]int,
-	backlogs:   [MOST_DOORS][dynamic]int,
+	backlogs:   [MOST_SOCKETS][dynamic]int,
 	socks:      [dynamic]Socket,
 	clients:    [dynamic]Client,
 	lines:      [dynamic]Line,
@@ -261,7 +263,7 @@ clean :: proc(w: ^World) {
 run :: proc(w: ^World, bug: Mistake, scene: proc(w: ^World)) -> string {
 	context = w.normal
 	clean(w)
-	w.f.threads, w.f.doors = 1, 1
+	w.f.threads, w.f.doors, w.f.sockets = 1, 1, 1
 	scene(w)
 	live(w, bug)
 	if w.tls.on { end_tls(w) }
@@ -271,6 +273,7 @@ run :: proc(w: ^World, bug: Mistake, scene: proc(w: ^World)) -> string {
 @(private)
 live :: proc(w: ^World, bug: Mistake) {
 	w.f.threads, w.f.doors = max(w.f.threads, 1), max(w.f.doors, 1)
+	w.f.sockets = clamp(w.f.sockets, 1, w.f.threads)
 	if w.tls.on { w.config.sides = w.tls.sides[:w.f.doors] }
 	w.config.bug, w.config.h1_bug, w.config.handler, w.config.takes, w.config.leaves, w.bug = bug.core, bug.h1, app, takes, somebody_else, bug
 	refuse := w.f.refuse
@@ -278,11 +281,11 @@ live :: proc(w: ^World, bug: Mistake) {
 	if w.f.stop_at > 0 { plan(w, w.f.stop_at, .Stop, 0) }
 	w.members = make([]crew.Member, w.f.threads)
 	defer delete(w.members)
-	doors: [MOST_DOORS]i32
+	doors: [MOST_SOCKETS]i32
 	defer w.all = {}
 	for &d, i in doors { d = i32(LISTENER - i) }
 	w.all = {
-		core = w.config, ring = !w.f.by_ready, dense = w.f.dense, doors = doors[:w.f.doors], begins = begins, closes = closes, ends = ends,
+		core = w.config, ring = !w.f.by_ready, dense = w.f.dense, doors = doors[:w.f.doors * w.f.sockets], sockets = w.f.sockets, begins = begins, closes = closes, ends = ends,
 		bug = bug.crew, loop_bug = bug.loop, door_bug = bug.door, members = w.members, names = &w.names, tables = w.tables,
 		wall = wall if w.tls.on else nil, wall_us = w.f.wall,
 	}
@@ -384,11 +387,12 @@ happen :: proc(w: ^World, e: Event) {
 		c.sock = len(w.socks) - 1
 		c.state = .Talking
 		c.at = max(i64)
-		append(&w.backlogs[c.door], c.sock)
+		listener := c.door * w.f.sockets + (pick(&w.c, w.f.sockets) if w.f.sockets > 1 else 0)
+		append(&w.backlogs[listener], c.sock)
 		if w.telling { tell(w, "client %d connects", e.who) }
 		if c.secure { tls_begin(w, int(e.who)) }
-		for &f, i in w.flights { if f.used && !f.planned && f.op.kind == .Accept && int(f.op.fd) == LISTENER - c.door { go_again(w, i) } }
-		has_news(w, LISTENER - c.door)
+		for &f, i in w.flights { if f.used && !f.planned && f.op.kind == .Accept && int(f.op.fd) == LISTENER - listener { go_again(w, i) } }
+		has_news(w, LISTENER - listener)
 		look(w, int(e.who))
 	case .To_Server:
 		s := &w.socks[e.who]
@@ -677,6 +681,7 @@ chaos :: proc(w: ^World) {
 		settle = pick(c, 8) == 1,
 		threads = often(c, 1, 1, 2, 3), doors = often(c, 1, 1, 2), database = pick(c, 3) == 1, breaks = often(c, 0, 0, 10, 40),
 		busybody = often(c, 0, 0, 10, 40), holds = often(c, 0, 0, 0, 50),
+		sockets = often(c, 1, 1, 3),
 	}
 	w.f.tolerance = 3 * w.f.lag + 1000
 	w.config = {

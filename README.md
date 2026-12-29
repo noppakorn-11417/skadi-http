@@ -32,7 +32,7 @@ main :: proc() {
 ## Highlights
 
 - **All of HTTP/1.1 that a server needs:** connections that stay open, several requests at once, bodies with a length and in chunks, `Expect: 100-continue`, `HEAD`. What two servers could read differently is refused.
-- **A thread for each processor,** and each new connection goes to the one that has the fewest.
+- **A thread for each processor,** and none has clearly more connections than another one. On Linux each of them lets people in.
 - **HTTPS with a TLS 1.3 of its own,** and a key exchange that a quantum computer does not break. A new connection costs less than half of what it costs with OpenSSL. Whoever wants OpenSSL has it behind the same words. See [HTTPS](#https).
 - **Answers that come later.** A handler that has to wait takes a ticket, and any thread gives the answer.
 - **The loop is yours as well.** A handler that asks a database lets the loop of its thread call when the answer is there. Nobody blocks, and nothing goes from one thread to another.
