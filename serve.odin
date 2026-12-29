@@ -25,8 +25,12 @@ Config :: struct {
 	connections: int,               // so many at once, in all: 4,096 for each thread
 	head_max:    int,               // the first line and the fields of a request, 16 KB. That is also the most there can be
 	body_max:    int,               // 1 MB
+	loose:       bool,              // an address in a request may have what no browser sends as it is: `"`, `<`, `>` and a backslash
+	holds:       proc(bytes: int) -> bool,        // hears of so many bytes more, or less, that a connection has, on its own thread. When it says no to more,
+	                                              // there is no memory: such a client gets a 500 or is let go. Without it there is all that the machine has
 	idle:        time.Duration,     // so long a connection may be silent between two requests: a minute
 	request:     time.Duration,     // so long a request may take to come, from its first byte to its last: 30 seconds
+	pace:        int,               // and a second more for so many bytes of its body: 500
 	write:       time.Duration,     // so long a client may take nothing of its answer: 30 seconds
 	handshake:   time.Duration,     // so long it may take until TLS is through, from the moment when somebody comes: 10 seconds
 	stop:        time.Duration,     // after `stop` whoever still waits for an answer has so much time: 10 seconds
@@ -118,6 +122,7 @@ start :: proc(s: ^Server, config: Config) -> Error {
 	usual(&c.body_max, 1 << 20)
 	usual(&c.idle, time.Minute)
 	usual(&c.request, 30 * time.Second)
+	usual(&c.pace, 500)
 	usual(&c.write, 30 * time.Second)
 	usual(&c.handshake, 10 * time.Second)
 	usual(&c.stop, 10 * time.Second)
@@ -153,10 +158,10 @@ start :: proc(s: ^Server, config: Config) -> Error {
 	s.names = head.names_make()
 	s.crew = {
 		core = {
-			handler = c.handler, takes = c.takes, leaves = give_away if c.leaves != nil else nil, slots = max((c.connections + c.threads - 1) / c.threads, 1),
+			handler = c.handler, takes = c.takes, loose = c.loose, leaves = give_away if c.leaves != nil else nil, slots = max((c.connections + c.threads - 1) / c.threads, 1),
 			buffers = 8 if dense else 1024, buffer_size = 32 << 10 if dense else 4096,
 			sides = sides, head_max = c.head_max, body_max = c.body_max, memo = 32, extra_max = 16 << 10, in_max = 64 << 10, out_max = 64 << 10,
-			idle_us = us(c.idle), request_us = us(c.request), write_us = us(c.write), shake_us = us(c.handshake), linger_us = 1_000_000, knock_us = 100_000, stop_us = us(c.stop),
+			idle_us = us(c.idle), request_us = us(c.request), pace = i64(c.pace), write_us = us(c.write), shake_us = us(c.handshake), linger_us = 1_000_000, knock_us = 100_000, stop_us = us(c.stop),
 			tick = 16,
 		},
 		ring = ring, dense = dense, doors = listeners[:], wall = proc() -> i64 { return time.to_unix_seconds(time.now()) },
@@ -258,6 +263,7 @@ run :: proc(data: rawptr) {
 	t := (^Thread)(data)
 	s, m := t.server, t.member
 	blocks.make_cache(&t.cache, s.allocator)
+	t.cache.holds = s.config.holds
 	// What a call takes from here is gone after the round.
 	core.make_scratch(&t.scratch, 64 << 10, s.allocator)
 	context.temp_allocator = core.scratch_allocator(&t.scratch)

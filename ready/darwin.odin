@@ -109,7 +109,11 @@ when !PRETENDED {
 		gone: c.int
 		size := posix.socklen_t(size_of(gone))
 		if n > 0 {
-			if posix.getsockopt(raw(fd), posix.SOL_SOCKET, .ERROR, &gone, &size) == .OK { #partial switch posix.Errno(gone) { case .ECONNRESET, .EPIPE, .ETIMEDOUT: return io.RESET } }
+			if posix.getsockopt(raw(fd), posix.SOL_SOCKET, .ERROR, &gone, &size) == .OK {
+				#partial switch posix.Errno(gone) {
+				case .ECONNRESET, .EPIPE, .ETIMEDOUT: return io.RESET
+				}
+			}
 			return int(n)
 		}
 		// Nothing is there. Is anybody?

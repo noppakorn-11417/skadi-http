@@ -67,6 +67,7 @@ Bug :: enum {
 	Buffer_By_The_Result,             // a buffer that comes with nothing in it does not go back
 	Memory_Kept_To_The_End,           // what a connection had read stays until the last completion has come
 	Only_One_Way,                     // nothing more is sent, and somebody waits for a receive that will never end
+	Long_Body_In_The_Same_Time,       // a client gets no more time for a long body than for a short one
 	Body_For_Head,                    // only the head is wanted, and the body comes as well
 	// About the time.
 	Blamed_Without_A_Question,        // the kernel would have said if there was something. But it says only so much for one call
@@ -135,6 +136,7 @@ Config :: struct {
 	handler:     Handler,
 	takes:       proc(q: ^Request) -> bool,       // whether a request is answered here, as soon as its head is there. nil: each of them is. When this
 	                      // says no, its connection leaves for good, with everything that was read and not looked at. That is not for a door with TLS
+	loose:       bool,    // see ../h1
 	leaves:      proc(fd: i32, door: int, head, rest: []u8),       // whoever goes on with it. The two texts belong together, and are gone after this
 	slots:       int,     // connections at once
 	buffers:     int,     // receive buffers, shared by all. A power of two
@@ -148,6 +150,7 @@ Config :: struct {
 	sides:       []^tls.Side,       // for each door the one that does TLS there. Nothing where everybody can read along
 	idle_us:     i64,
 	request_us:  i64,     // from the first byte of a request to the last one
+	pace:        i64,     // and a second more for so many bytes of its body. 0: no more, however long it is
 	write_us:    i64,     // without any progress
 	linger_us:   i64,     // after the last answer
 	shake_us:    i64,     // from the moment when somebody came until TLS is through
@@ -238,7 +241,7 @@ make_server :: proc(s: ^Server, config: Config, memory: runtime.Allocator, names
 	if s.direct_min <= 0 { s.direct_min = 16 << 10 }       // a send costs more than copying a short body
 	make_scratch(&s.scratch, 64 << 10, context.allocator)
 	h1.make_common(&s.http, names, tables, make([]h1.Memo, s.memo), s.head_max, s.body_max, s.extra_max)
-	s.http.bug, s.http.takes = s.h1_bug, s.takes
+	s.http.bug, s.http.takes, s.http.loose = s.h1_bug, s.takes, s.loose
 	s.conns = make([]Conn, s.slots)
 	due.make_table(&s.soon, s.slots, s.tick)
 	s.free = make([dynamic]u32, 0, s.slots)

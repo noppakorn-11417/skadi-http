@@ -9,7 +9,7 @@ import io "../../io"
 // Each is told four times: with the pretended io_uring and with the pretended epoll, and each of them once with a kernel that says
 // everything at once, and once with one that does or says a single thing for each call. That one also puts what comes into the same buffer,
 // one behind the other.
-TALES   :: 74
+TALES   :: 75
 STORIES :: 4 * TALES
 
 small_story :: proc(w: ^World, number: int) {
@@ -303,6 +303,10 @@ small_story :: proc(w: ^World, number: int) {
 		say(w, 0, {.Elsewhere}).breaks_at = 40
 		say(w, 100, {.Elsewhere})
 		w.f.stop_at = 1250
+	case 74: // a body comes so slowly that it takes longer than a short one may, and still fast enough
+		k := say(w, 0, {echo, now})
+		k.pace, k.gap = 30, 4500
+		w.config.pace = 5000
 	case 73: // nobody else has the keys
 		say(w, 0, {now, .Elsewhere})
 		speak_tls(w)
@@ -351,6 +355,7 @@ say :: proc(w: ^World, after: i64, kinds: []Want_Kind, closes := false, takes :=
 		case .Echo:
 			k.n = 70
 			fmt.sbprintf(&b, "POST /echo HTTP/1.1\r\nhost: a\r\ncontent-length: 70\r\n\r\n")
+			k.body_at = strings.builder_len(b)
 			for j in 0 ..< k.n { strings.write_byte(&b, big_byte(id, j)) }
 		}
 		k.end = strings.builder_len(b)

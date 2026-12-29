@@ -184,6 +184,64 @@ the_end :: proc(t: ^testing.T) {
 	time.sleep(40 * time.Millisecond)      // the thread that answers has to be gone before the memory is counted
 }
 
+// Some requests are for somebody else. He gets the socket and every byte from the first one of his request on, and the server has no more to do with
+// it: its number goes to the next client, also when that one comes at once.
+@(test)
+who_goes_elsewhere :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()      // the one of the tests is for a single thread
+	@(static) went: int
+	for engine in skadi.Engine {
+		went = 0
+		s: skadi.Server
+		err := skadi.start(&s, {
+			address = "127.0.0.1", port = -1, threads = 2, handler = handler, body_max = 1000, engine = engine,
+			takes  = proc(q: ^skadi.Request) -> bool { return !strings.has_prefix(skadi.path(q), "/elsewhere") },
+			leaves = proc(l: ^skadi.Loop, socket: net.TCP_Socket, door: int, head, rest: []u8) {
+				sync.atomic_add(&went, 1)
+				net.set_blocking(socket, true)
+				said := strings.concatenate({string(head), string(rest)}, context.temp_allocator)
+				b := strings.builder_make(context.temp_allocator)
+				strings.write_string(&b, said)
+				// This thread waits here for the rest, which nobody may do. But it is a test.
+				buffer: [4096]u8
+				net.set_option(socket, .Receive_Timeout, 5 * time.Second)
+				for { n, bad := net.recv_tcp(socket, buffer[:]); if n <= 0 || bad != nil { break }; strings.write_bytes(&b, buffer[:n]) }
+				net.send_tcp(socket, transmute([]u8)fmt.tprintf("here are %d bytes: %s", strings.builder_len(b), strings.to_string(b)))
+				net.close(socket)
+			},
+		})
+		if err == .No_Ring { continue }
+		testing.expectf(t, err == nil, "%v: %v", engine, err)
+		H :: " HTTP/1.1\r\nHost: a\r\n"
+		long := strings.repeat("x", 100_000, context.temp_allocator)
+		his := fmt.tprintf("POST /elsewhere%scontent-length: %d\r\n\r\n%s", H, len(long), long)       // much more than the server takes
+		answer := ask(t, &s, fmt.tprintf("GET /param?q=1%s\r\n%s", H, his))
+		testing.expectf(t, strings.contains(answer, "\r\n\r\n[1]here are ") && strings.has_suffix(answer, fmt.tprintf("here are %d bytes: %s", len(his), his)), "%v: %q", engine, answer[:min(len(answer), 300)])
+		for i in 0 ..< 200 {
+			gone := ask(t, &s, "GET /elsewhere" + H + "\r\n")
+			testing.expectf(t, strings.has_prefix(gone, "here are "), "%v, %d: %q", engine, i, gone)
+			expect(t, ask(t, &s, fmt.tprintf("GET /param?q=%d%s\r\n", i, H)), "200 OK", fmt.tprintf("[%d]", i))
+		}
+		testing.expect_value(t, went, 201)
+		finish(&s)
+	}
+}
+
+// What RFC 3986 does not want in an address, and curl sends as it was typed.
+@(test)
+a_loose_address :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()      // the one of the tests is for a single thread
+	for loose in ([]bool{false, true}) {
+		s: skadi.Server
+		testing.expect_value(t, skadi.start(&s, {address = "127.0.0.1", port = -1, threads = 1, handler = handler, loose = loose}), skadi.Error.None)
+		answer := ask(t, &s, `GET /param?q="<\>" HTTP/1.1` + "\r\nHost: a\r\n\r\n")
+		if loose { expect(t, answer, "200 OK", `["<\>"]`) } else { expect(t, answer, "400 Bad Request", "") }
+		expect(t, ask(t, &s, "GET /param?q=a#b HTTP/1.1\r\nHost: a\r\n\r\n"), "400 Bad Request", "")
+		expect(t, ask(t, &s, "GET /param?q=\x7f HTTP/1.1\r\nHost: a\r\n\r\n"), "400 Bad Request", "")
+		finish(&s)
+	}
+}
+
 @(test)
 what_does_not_begin :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()      // the one of the tests is for a single thread

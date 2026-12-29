@@ -16,6 +16,10 @@ a_block_is_ones_own :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	c: blocks.Cache
 	blocks.make_cache(&c, mem.tracking_allocator(&track))
+	// Somebody counts what is held, and it is never less than what was asked for.
+	@(static) counted: int
+	counted = 0
+	c.holds = proc(bytes: int) -> bool { counted += bytes; return true }
 	a := blocks.allocator(&c)
 
 	Held :: struct { data: []u8, mark: u8 }
@@ -59,9 +63,14 @@ a_block_is_ones_own :: proc(t: ^testing.T) {
 			h.data = data
 		}
 		for i in 0 ..< len(h.data) { h.data[i] = h.mark }
+		if round % 100 == 0 { asked := 0; for x in held { asked += len(x.data) }; testing.expectf(t, counted >= asked, "%d bytes are held, and %d are counted", asked, counted) }
 		if round % 500 == 0 { for x in held { if x.data != nil && !whole(t, x, "another one") { return } } }
 	}
 	for &h in held { if h.data != nil { runtime.mem_free_with_size(raw_data(h.data), len(h.data), a) } }
+	testing.expect_value(t, counted, 0)
+	c.holds = proc(bytes: int) -> bool { return bytes < 1000 }
+	_, refused := runtime.mem_alloc_bytes(2000, 16, a)
+	testing.expect_value(t, refused, runtime.Allocator_Error.Out_Of_Memory)
 	blocks.destroy_cache(&c)
 	testing.expectf(t, len(track.allocation_map) == 0, "%d blocks are left", len(track.allocation_map))
 	testing.expectf(t, len(track.bad_free_array) == 0, "something is given back that is not its own")

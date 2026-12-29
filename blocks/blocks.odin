@@ -8,11 +8,12 @@ import "base:runtime"
 CLASSES := [7]int{512, 1536, 4 << 10, 9 << 10, 17 << 10, 34 << 10, 67 << 10}
 @(private, rodata)
 KEPT    := [7]int{256, 256, 256, 227, 120, 60, 31}        // of each class at most so many, and not more than 2 MB
-HEADER  :: 16        // which class a block has: `free` does not say the size
+HEADER  :: 16        // which class a block has, or how large it is when it has none: `free` does not say that
 
 Cache :: struct {
 	backing: runtime.Allocator,
 	free:    [7][dynamic]rawptr,
+	holds:   proc(bytes: int) -> bool,       // hears of so many bytes more, or less, that somebody has. When it says no to more, there is none. May be nil
 }
 
 make_cache :: proc(c: ^Cache, backing: runtime.Allocator) { c.backing = backing; for &f in c.free { f.allocator = backing } }
@@ -29,13 +30,18 @@ class_of :: #force_inline proc(size: int) -> int { for s, i in CLASSES { if size
 @(private)
 take :: proc(c: ^Cache, size: int, zero: bool) -> ([]byte, runtime.Allocator_Error) {
 	k := class_of(size)
+	whole := CLASSES[k] if k >= 0 else size
+	if c.holds != nil && !c.holds(whole) { return nil, .Out_Of_Memory }
 	base: rawptr
 	if k >= 0 && len(c.free[k]) > 0 { base = pop(&c.free[k]) } else {
-		b, err := runtime.mem_alloc_non_zeroed((CLASSES[k] if k >= 0 else size) + HEADER, 16, c.backing)
-		if err != nil { return nil, err }
+		b, err := runtime.mem_alloc_non_zeroed(whole + HEADER, 16, c.backing)
+		if err != nil {
+			if c.holds != nil { c.holds(-whole) }
+			return nil, err
+		}
 		base = raw_data(b)
 	}
-	(^int)(base)^ = k
+	(^[2]int)(base)^ = {k, whole}
 	p := ([^]byte)(uintptr(base) + HEADER)
 	if zero { runtime.mem_zero(p, size) }
 	return p[:size], nil
@@ -45,6 +51,7 @@ take :: proc(c: ^Cache, size: int, zero: bool) -> ([]byte, runtime.Allocator_Err
 give :: proc(c: ^Cache, old: rawptr) {
 	base := rawptr(uintptr(old) - HEADER)
 	k := (^int)(base)^
+	if c.holds != nil { c.holds(-(^[2]int)(base)[1]) }
 	if k >= 0 && len(c.free[k]) < KEPT[k] { append(&c.free[k], base) } else { runtime.mem_free(base, c.backing) }
 }
 

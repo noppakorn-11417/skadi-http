@@ -405,6 +405,7 @@ happen :: proc(w: ^World, e: Event) {
 			return
 		}
 		for &k in c.wants {
+			if k.first > 0 && k.last == 0 && has_its_pace(w, &k) && dawdles(w, s, &k) { k.dawdled = true }
 			if k.first == 0 && k.begun && int(e.n) > k.from { k.first = w.now }
 			if k.last == 0 && k.to > 0 && int(e.n) >= k.to { k.last = w.now }
 			if k.keys.to == k.keys.from { continue }
@@ -683,7 +684,7 @@ chaos :: proc(w: ^World) {
 		head_max = 160, body_max = 200, extra_max = 100, memo = often(c, 2, 0, 4), in_max = often(c, 1024, 256, 64), out_max = often(c, 1024, 256, 64),
 		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, shake_us = 10_000, knock_us = 5_000, tick = uint(often(c, 9, 7, 0)),
 	}
-	w.config.stop_us = i64(often(c, 0, 0, 30_000, 8_000))
+	w.config.stop_us, w.config.pace = i64(often(c, 0, 0, 30_000, 8_000)), i64(often(c, 0, 0, 5_000, 20_000))
 	w.config.direct_min = often(c, 1, 1, 100, 1 << 30)      // whether a body that stays is copied all the same
 	w.f.tolerance += 2 << w.config.tick        // whatever the server does by the clock is up to one tick late, and sometimes twice
 	if pick(c, 6) == 1 { w.f.stop_at = 1000 + i64(pick(c, 60_000)) }

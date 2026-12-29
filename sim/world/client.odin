@@ -20,6 +20,8 @@ Want :: struct {
 	begun:       bool,      // the first of them is there
 	close:       bool,      // the client asks for the connection to end after it
 	first, last: i64,       // when its first and its last byte came to the machine of the server
+	body_at:     int,       // where in the script a body with a length begins. 0: there is none
+	dawdled:     bool,      // so little of that had come at some moment that the server could give up
 	pause:       int,       // from here in the script on, it waits for a word of the server before it says the rest. 0: it does not wait
 	go_on:       bool,      // that word was there, or it has waited for long enough
 	heard:       bool,      // the word was there
@@ -246,9 +248,22 @@ send_end :: proc(w: ^World, who: int) {
 
 // slow says whether a request took so long to come that the server may give up. Or the new keys before it did: as long as a record is not whole,
 // nobody can say what it is.
-slow :: proc(w: ^World, k: ^Want) -> bool {
+slow :: proc(w: ^World, s: ^Socket, k: ^Want) -> bool {
+	if has_its_pace(w, k) && k.first > 0 { return k.dawdled || k.last == 0 && dawdles(w, s, k) }
 	too_long :: proc(w: ^World, first, last: i64) -> bool { return first > 0 && (last == 0 || last - first > w.config.request_us - w.f.tolerance) }
 	return too_long(w, k.first, k.last) || too_long(w, k.keys.first, k.keys.last)
+}
+
+// has_its_pace: for so many bytes of a body its client has more time. Around the chunks of one there are bytes that do not count, and with TLS too, so there
+// the judge knows less.
+@(private)
+has_its_pace :: proc(w: ^World, k: ^Want) -> bool { return w.config.pace > 0 && k.body_at > 0 && !w.tls.on }
+
+// dawdles says whether the time for a request is up now, with what has come of it.
+@(private)
+dawdles :: proc(w: ^World, s: ^Socket, k: ^Want) -> bool {
+	came := i64(clamp(s.arrived - k.body_at, 0, k.end - k.body_at))
+	return w.now - k.first > w.config.request_us + came * 1_000_000 / w.config.pace - w.f.tolerance
 }
 
 hear :: proc(w: ^World, who: int, data: []u8) {
@@ -301,7 +316,7 @@ hear :: proc(w: ^World, who: int, data: []u8) {
 		if status == 500 && refused_since(&w.memory, w.socks[c.sock].accepted) && c.last { c.lost = true; c.closing = true; return }
 		// The answer to a question can get lost in two ways: the database is gone, or there is no memory for the letter with it.
 		no_answer := status == 503 && k.kind == .Ask && w.gone_asks[k.id] || status == 500 && (k.kind == .Ask || k.kind == .Wait) && w.papers.refused > 0
-		if status != k.status && !(status == 408 && (slow(w, k) || c.attacked)) && !no_answer { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
+		if status != k.status && !(status == 408 && (slow(w, &w.socks[c.sock], k) || c.attacked)) && !no_answer { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
 		if status == k.status && size != k.n { fail(w, "client %d: answer %d has %d bytes and not %d", who, c.answered, size, k.n); return }
 		if (k.close || status >= 400 && status != 404 && !no_answer) && !c.last { fail(w, "client %d: answer %d does not say that it is the last one", who, c.answered); return }
 		if c.last && !k.close && !w.socks[c.sock].elsewhere && (status < 400 || status == 404 || no_answer) && w.stopped_at == 0 { fail(w, "client %d: answer %d is the last one for no reason", who, c.answered); return }
@@ -355,7 +370,7 @@ judge_the_end :: proc(w: ^World, who: int) {
 	if unread { return }
 	if c.attacked && (TOLD[c.attack] == .Close_Notify || !c.struck) { return }
 	if c.struck { fail(w, "client %d has done %v, and nobody tells it what is wrong", who, c.attack); return }
-	if slow(w, k) { fail(w, "client %d was too slow, and nobody tells it", who); return }
+	if slow(w, s, k) { fail(w, "client %d was too slow, and nobody tells it", who); return }
 	fail(w, "client %d gets %d of %d answers, and then the connection ends", who, c.answered, len(c.wants))
 }
 
@@ -388,6 +403,7 @@ write_script :: proc(w: ^World, who, count: int) {
 		case .Echo, .Too_Large:
 			k.n = pick(&w.c, w.config.body_max + 1) if k.kind == .Echo else w.config.body_max + 1 + pick(&w.c, 300)
 			fmt.sbprintf(&b, "POST /echo HTTP/1.1\r\nhost: a\r\ncontent-length: %d\r\n%s\r\n", k.n, last)
+			k.body_at = strings.builder_len(b) if k.kind == .Echo else 0
 			for j in 0 ..< k.n { strings.write_byte(&b, big_byte(id, j)) }
 			if k.kind == .Too_Large { k.n, k.status = 0, 413 }
 		case .Chunked:

@@ -55,6 +55,7 @@ Common :: struct {
 	fields:    head.Fields,
 	tail:      [dynamic]u8,
 	secret:    u64,        // the names in a head that are nobody else's business
+	loose:     bool,       // an address may have what RFC 3986 does not want there and some programs send all the same: `"`, `<`, `>` and a backslash
 	takes:     proc(q: ^Request) -> bool,   // whether a request is for this server, as soon as its head is there. nil: each of them is
 	last_id:   u32,
 }
@@ -74,7 +75,11 @@ MEMO_SIZE :: 1024
 make_common :: proc(c: ^Common, names: ^head.Names, tables: head.Tables, memo: []Memo, head_max, body_max, extra_max: int) {
 	c^ = {names = names, tables = tables, memo = memo, head_max = head_max, body_max = body_max, extra_max = extra_max}
 	c.tail = make([dynamic]u8, 0, extra_max)
-	for name, i in head.KNOWN { switch name { case "cookie", "authorization", "proxy-authorization", "idempotency-key": c.secret |= 1 << uint(i) } }
+	for name, i in head.KNOWN {
+		switch name {
+		case "cookie", "authorization", "proxy-authorization", "idempotency-key": c.secret |= 1 << uint(i)
+		}
+	}
 }
 
 destroy_common :: proc(c: ^Common) { delete(c.tail) }
@@ -205,6 +210,9 @@ stopped :: proc(c: ^Common, r: ^Reader, q: ^Request) -> (status: int) {
 	return q.status
 }
 
+// has_come is how much of the body of a request is there.
+has_come :: #force_inline proc(r: ^Reader) -> int { return len(r.part.body) if r.part != nil else 0 }
+
 // begun says whether a part of a request is there, so that somebody waits for the rest.
 begun :: #force_inline proc(r: ^Reader) -> bool { return r.part != nil }
 
@@ -298,7 +306,7 @@ read :: proc(c: ^Common, r: ^Reader, q: ^Request, data: []u8) -> (size: int) {
 		return
 	case q.body_len > c.body_max && c.takes == nil: q.status = 413; return 0
 	}
-	q.status = target(q, p)
+	q.status = target(c, q, p)
 	if q.status == 0 && q.known & (1 << head.EXPECT) != 0 && q.minor == 1 && !head.is(head.value(&q.h, raw_data(data), head.EXPECT), "100-continue") { q.status = 417 }
 	return size if q.status == 0 else 0
 }
@@ -355,10 +363,10 @@ first_line :: proc(data: []u8) -> bool { for b, i in data { if b == '\n' && i > 
 
 // target looks at what is asked for, and for whom. The path is what stands behind the host when somebody sends a whole address.
 @(private)
-target :: #force_inline proc(q: ^Request, data: [^]u8) -> (status: int) #no_bounds_check {
+target :: #force_inline proc(c: ^Common, q: ^Request, data: [^]u8) -> (status: int) #no_bounds_check {
 	q.other_host = ""
 	size := int(q.query.at) + int(q.query.len) - int(q.path.at) if q.query.at > 0 else int(q.path.len)
-	if !clean(data[q.path.at:], size, int(q.path.len)) { return 400 }
+	if !clean(data[q.path.at:], size, int(q.path.len), c.loose) { return 400 }
 	if data[q.path.at] == '/' && !(q.method.len == 7 && head.text(data, q.method) == "CONNECT") { return 0 }
 	return odd_target(q, data, string(data[q.path.at:][:size]))
 }
@@ -393,13 +401,14 @@ host :: proc(q: ^Request) -> string {
 // `|` and `[`, so those are taken. What no browser sends is none: `"`, `#`, `<`, `>`, a backslash in the path, and everything over 126.
 // 16 bytes at once, and what is behind the end does not count.
 @(private)
-clean :: #force_inline proc(p: [^]u8, size, path: int) -> bool #no_bounds_check {
+clean :: #force_inline proc(p: [^]u8, size, path: int, loose: bool) -> bool #no_bounds_check {
 	for i := 0; i < size; i += 16 {
 		v := intrinsics.unaligned_load((^simd.u8x16)(p[i:]))
 		at := simd.u8x16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-		bad := simd.lanes_ge(v, (simd.u8x16)(0x7f)) | simd.lanes_eq(v, (simd.u8x16)('"')) | simd.lanes_eq(v, (simd.u8x16)('#')) | simd.lanes_eq(v, (simd.u8x16)('<')) | simd.lanes_eq(v, (simd.u8x16)('>'))
+		bad := simd.lanes_ge(v, (simd.u8x16)(0x7f)) | simd.lanes_eq(v, (simd.u8x16)('#'))
+		if !loose { bad |= simd.lanes_eq(v, (simd.u8x16)('"')) | simd.lanes_eq(v, (simd.u8x16)('<')) | simd.lanes_eq(v, (simd.u8x16)('>')) }
 		bad &= simd.lanes_lt(at, (simd.u8x16)(u8(min(size - i, 16))))
-		bad |= simd.lanes_eq(v, (simd.u8x16)('\\')) & simd.lanes_lt(at, (simd.u8x16)(u8(clamp(path - i, 0, 16))))
+		if !loose { bad |= simd.lanes_eq(v, (simd.u8x16)('\\')) & simd.lanes_lt(at, (simd.u8x16)(u8(clamp(path - i, 0, 16)))) }
 		if simd.reduce_or(bad) != 0 { return false }
 	}
 	return true
