@@ -43,6 +43,7 @@ Faults :: struct {
 	asks_to_close:  int,
 	stop_at:        i64,
 	settle:         bool,
+	takes:          i64,   // so long a round takes, because there is so much to do in it
 	per_call:       int,   // so much the kernel does or says for one call, and it does not say that there is more. 0: all of it
 	by_ready:       bool,  // the kernel only says that something can be read or written: ready.odin
 	mac:            bool,  // and it does so as macOS does
@@ -52,6 +53,7 @@ Faults :: struct {
 	threads:        int,
 	behind:         int,   // this thread hears everything a little later. 0: nobody, and the first one never does
 	doors:          int,
+	sockets:        int,            // for each door, each on another thread
 	database:       bool,  // each thread has a connection to one, and some of the answers come from there
 	breaks:         int,   // percent of the answers of the database after which its connection is gone
 	no_waits:       int,   // percent of the waits that the kernel refuses
@@ -65,6 +67,7 @@ Faults :: struct {
 
 MOST_THREADS :: 3
 MOST_DOORS   :: 2
+MOST_SOCKETS :: 3 * MOST_DOORS      // of all doors together
 
 // Side is one thread of the server, and what the kernel has for this one alone.
 Side :: struct {
@@ -97,7 +100,7 @@ Side :: struct {
 	engine:    ready.Engine,
 	watches:   [FDS]Watch,
 	listens:   [FDS]Listen,
-	accepts:   [MOST_DOORS]int, // so many since it has asked for news
+	accepts:   [MOST_SOCKETS]int, // so many since it has asked for news
 	got:       [64]io.Completion,
 	pending:   []io.Completion, // what the last call has given
 }
@@ -128,7 +131,7 @@ World :: struct {
 	stalled:    bool,         // a thread has not run for a while, and from then on nobody can say what was late
 	flights:    [dynamic]Flight,
 	fds:        [FDS]int,
-	backlogs:   [MOST_DOORS][dynamic]int,
+	backlogs:   [MOST_SOCKETS][dynamic]int,
 	socks:      [dynamic]Socket,
 	clients:    [dynamic]Client,
 	lines:      [dynamic]Line,
@@ -179,7 +182,7 @@ make_world :: proc() -> ^World {
 	// These are looked at while the next one comes, so they may not move.
 	reserve(&w.lines, 256); reserve(&w.promises, 1024); reserve(&w.tickets, 256)
 	engine.kernel = {engine_start, engine_destroy, engine_ask, engine_take, engine_ring, engine_is_ready, proc() -> i64 { return here.now }}
-	ready.kernel = {ready_watch, ready_watch_writes, ready_listen, ready_forget, engine_is_ready, ready_wait, ready_accept, ready_recv, ready_unread, ready_untaken, ready_send, ready_shutdown, ready_close, proc() -> i64 { return here.now }}
+	ready.kernel = {ready_watch, ready_watch_writes, ready_unwatch, ready_listen, ready_forget, engine_is_ready, ready_wait, ready_accept, ready_recv, ready_unread, ready_untaken, ready_send, ready_shutdown, ready_close, proc() -> i64 { return here.now }}
 	return w
 }
 
@@ -261,7 +264,7 @@ clean :: proc(w: ^World) {
 run :: proc(w: ^World, bug: Mistake, scene: proc(w: ^World)) -> string {
 	context = w.normal
 	clean(w)
-	w.f.threads, w.f.doors = 1, 1
+	w.f.threads, w.f.doors, w.f.sockets = 1, 1, 1
 	scene(w)
 	live(w, bug)
 	if w.tls.on { end_tls(w) }
@@ -271,18 +274,19 @@ run :: proc(w: ^World, bug: Mistake, scene: proc(w: ^World)) -> string {
 @(private)
 live :: proc(w: ^World, bug: Mistake) {
 	w.f.threads, w.f.doors = max(w.f.threads, 1), max(w.f.doors, 1)
+	w.f.sockets = clamp(w.f.sockets, 1, w.f.threads)
 	if w.tls.on { w.config.sides = w.tls.sides[:w.f.doors] }
-	w.config.bug, w.config.h1_bug, w.config.handler, w.bug = bug.core, bug.h1, app, bug
+	w.config.bug, w.config.h1_bug, w.config.handler, w.config.takes, w.config.leaves, w.bug = bug.core, bug.h1, app, takes, somebody_else, bug
 	refuse := w.f.refuse
 	w.deeds = w.f.busybody
 	if w.f.stop_at > 0 { plan(w, w.f.stop_at, .Stop, 0) }
 	w.members = make([]crew.Member, w.f.threads)
 	defer delete(w.members)
-	doors: [MOST_DOORS]i32
+	doors: [MOST_SOCKETS]i32
 	defer w.all = {}
 	for &d, i in doors { d = i32(LISTENER - i) }
 	w.all = {
-		core = w.config, ring = !w.f.by_ready, dense = w.f.dense, doors = doors[:w.f.doors], begins = begins, closes = closes, ends = ends,
+		core = w.config, ring = !w.f.by_ready, dense = w.f.dense, doors = doors[:w.f.doors * w.f.sockets], sockets = w.f.sockets, begins = begins, closes = closes, ends = ends,
 		bug = bug.crew, loop_bug = bug.loop, door_bug = bug.door, members = w.members, names = &w.names, tables = w.tables,
 		wall = wall if w.tls.on else nil, wall_us = w.f.wall,
 	}
@@ -384,16 +388,18 @@ happen :: proc(w: ^World, e: Event) {
 		c.sock = len(w.socks) - 1
 		c.state = .Talking
 		c.at = max(i64)
-		append(&w.backlogs[c.door], c.sock)
+		listener := c.door * w.f.sockets + (pick(&w.c, w.f.sockets) if w.f.sockets > 1 else 0)
+		append(&w.backlogs[listener], c.sock)
 		if w.telling { tell(w, "client %d connects", e.who) }
 		if c.secure { tls_begin(w, int(e.who)) }
-		for &f, i in w.flights { if f.used && !f.planned && f.op.kind == .Accept && int(f.op.fd) == LISTENER - c.door { go_again(w, i) } }
-		has_news(w, LISTENER - c.door)
+		for &f, i in w.flights { if f.used && !f.planned && f.op.kind == .Accept && int(f.op.fd) == LISTENER - listener { go_again(w, i) } }
+		has_news(w, LISTENER - listener)
 		look(w, int(e.who))
 	case .To_Server:
 		s := &w.socks[e.who]
 		c := &w.clients[s.client]
 		if s.gone { if !c.saw_reset && !s.reset { throw_away(w, int(e.who)) }; return }
+		if s.elsewhere { s.arrived, s.read = max(s.arrived, int(e.n)), max(s.arrived, int(e.n)); look(w, s.client); return }
 		if s.stopped && int(e.n) > s.arrived {
 			// Nobody receives any more. Linux resets whoever still sends, and macOS throws it away.
 			if w.f.mac { s.arrived = max(s.arrived, int(e.n)); s.read = s.arrived } else if !s.reset {
@@ -404,6 +410,7 @@ happen :: proc(w: ^World, e: Event) {
 			return
 		}
 		for &k in c.wants {
+			if k.first > 0 && k.last == 0 && has_its_pace(w, &k) && dawdles(w, s, &k) { k.dawdled = true }
 			if k.first == 0 && k.begun && int(e.n) > k.from { k.first = w.now }
 			if k.last == 0 && k.to > 0 && int(e.n) >= k.to { k.last = w.now }
 			if k.keys.to == k.keys.from { continue }
@@ -420,12 +427,14 @@ happen :: proc(w: ^World, e: Event) {
 		poke(w, int(e.who), .Recv)
 	case .End_To_Server:
 		w.socks[e.who].ended, w.socks[e.who].ended_at = true, w.now
+		if w.socks[e.who].elsewhere { he_goes(w, int(e.who)); return }
 		poke(w, int(e.who), .Recv)
 	case .Reset_To_Server:
 		s := &w.socks[e.who]
 		s.reset, s.reset_at = true, w.now
 		s.deaf = chance(&w.c, w.f.deaf)
 		resize(&s.stream, s.delivered)
+		if s.elsewhere { he_goes(w, int(e.who)); return }
 		if !s.deaf { poke(w, int(e.who), .Recv) }
 		poke(w, int(e.who), .Send)
 	case .To_Client:
@@ -459,6 +468,7 @@ happen :: proc(w: ^World, e: Event) {
 		look(w, int(e.who))
 	case .Client: if w.clients[e.who].at == e.at { act(w, int(e.who)) }
 	case .Answer: answer_it(w, int(e.who))
+	case .Elsewhere: he_goes(w, int(e.who))
 	case .Line: line_goes_on(w, int(e.who), int(e.n))
 	case .Tell: tell_somebody(w, int(e.who))
 	case .Renew: renew(w, int(e.who), int(e.n))
@@ -500,6 +510,8 @@ round :: proc(w: ^World, who: int) {
 		t.phase += 1
 		at_most = loop.prepare(&t.m.loop)
 	}
+	// Whoever is called can have nothing to say. Then nothing happens, and nobody calls the next one.
+	if n := core.hungry_ones(t.server); at_most > 0 && n > 0 { fail(w, "thread %d sleeps, and %d stand in the line for a buffer", t.number, n); return }
 	send_letters(w)
 	if w.failure == "" { letters_arrived(w) }
 	if w.failure != "" { return }
@@ -509,10 +521,11 @@ round :: proc(w: ^World, who: int) {
 	t.nap = at_most
 	if w.f.by_ready {
 		t.nap = 0
-		t.pending, _ = ready.take(&t.engine, t.got[:how_many(w, len(t.got))], at_most)
+		t.pending, _ = take_ready(w, how_many(w, len(t.got)), at_most)
 		if w.failure != "" { return }
 	} else { pass(w) }
 	if w.failure != "" { return }
+	if w.f.takes > 0 { t.sleeps = w.now + w.f.takes }
 	if len(t.pending) > 0 || len(t.queue) > 0 || len(t.works) > 0 || t.nap == 0 || t.rung { wake(w, t, w.now + lag(w)); return }
 	t.asleep = true
 	if t.nap < loop.LONGEST || w.f.minutes > 0 {
@@ -541,7 +554,7 @@ hear_the_kernel :: proc(w: ^World) {
 		remove_range(&t.queue, 0, len(done))
 		t.rung = false
 	} else {
-		if len(t.pending) == 0 { t.pending, _ = ready.take(&t.engine, t.got[:how_many(w, len(t.got))], 0) }
+		if len(t.pending) == 0 { t.pending, _ = take_ready(w, how_many(w, len(t.got)), 0) }
 		done = t.pending
 		t.pending = nil
 	}
@@ -608,11 +621,11 @@ judge_the_round :: proc(w: ^World) {
 				s.side, s.slot, s.accepted = t.number, slot, w.now
 			}
 		}
-		if c.state != .Free && c.state != .Open && int(c.input.len) + int(c.next.len) > 0 { fail(w, "a connection that has come to its end holds %d bytes", int(c.input.len) + int(c.next.len)); return }
+		if c.state != .Free && c.state != .Open && c.state != .Leaving && int(c.input.len) + int(c.next.len) > 0 { fail(w, "a connection that has come to its end holds %d bytes", int(c.input.len) + int(c.next.len)); return }
 		if c.tls != nil { judge_a_session(w, &c) }
 		// Whoever waits for its client holds no memory, but for a request or a record that is not whole.
 		left := int(c.out.len - c.sent) + int(c.next.len) + int(c.input.len) + c.big.left + (int(c.tls.out.len) if c.tls != nil else 0)
-		if c.state == .Open && !c.dead && !c.waiting && .Send not_in c.flying && left == 0 {
+		if c.state == .Open && !c.dead && !c.waiting && !c.going && .Send not_in c.flying && left == 0 {
 			if n := c.out.cap + c.next.cap + c.input.cap + (c.tls.out.cap if c.tls != nil else 0); n > 0 { fail(w, "a connection that has nothing to do holds %d bytes", n) }
 		}
 		if w.failure != "" { return }
@@ -672,6 +685,7 @@ chaos :: proc(w: ^World) {
 		settle = pick(c, 8) == 1,
 		threads = often(c, 1, 1, 2, 3), doors = often(c, 1, 1, 2), database = pick(c, 3) == 1, breaks = often(c, 0, 0, 10, 40),
 		busybody = often(c, 0, 0, 10, 40), holds = often(c, 0, 0, 0, 50),
+		sockets = often(c, 1, 1, 3),
 	}
 	w.f.tolerance = 3 * w.f.lag + 1000
 	w.config = {
@@ -679,8 +693,9 @@ chaos :: proc(w: ^World) {
 		head_max = 160, body_max = 200, extra_max = 100, memo = often(c, 2, 0, 4), in_max = often(c, 1024, 256, 64), out_max = often(c, 1024, 256, 64),
 		idle_us = 20_000, request_us = 15_000, write_us = 12_000, linger_us = 6_000, shake_us = 10_000, knock_us = 5_000, tick = uint(often(c, 9, 7, 0)),
 	}
-	w.config.stop_us = i64(often(c, 0, 0, 30_000, 8_000))
+	w.config.stop_us, w.config.pace = i64(often(c, 0, 0, 30_000, 8_000)), i64(often(c, 0, 0, 5_000, 20_000))
 	w.config.direct_min = often(c, 1, 1, 100, 1 << 30)      // whether a body that stays is copied all the same
+	w.config.calls, w.config.piece, w.config.in_a_turn, w.config.rounds, w.config.late_us = often(c, 0, 1), often(c, 0, 7, 40), often(c, 0, 1, 2), often(c, 0, 1), i64(often(c, 0, 1))
 	w.f.tolerance += 2 << w.config.tick        // whatever the server does by the clock is up to one tick late, and sometimes twice
 	if pick(c, 6) == 1 { w.f.stop_at = 1000 + i64(pick(c, 60_000)) }
 	w.f.aborted, w.f.empty, w.f.no_waits = percent(c), percent(c), often(c, 0, 0, 0, 2, 20)

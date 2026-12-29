@@ -18,7 +18,7 @@ Request :: struct {
 
 Header :: struct { name, value: string }
 
-MAX_HEADERS :: 100
+MAX_HEADERS :: 128
 MAX_HEAD    :: 16 << 10
 MAX_BODY    :: 1 << 20
 

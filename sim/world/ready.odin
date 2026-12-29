@@ -74,6 +74,13 @@ ask_ready :: proc(w: ^World, op: io.Op) {
 	ready.ask(&w.engine, op)
 }
 
+// take_ready is one call of the engine, in which nobody may get so much that the others wait for long.
+take_ready :: proc(w: ^World, most: int, at_most: i64) -> (done: []io.Completion, more: bool) {
+	for &s in w.socks { if s.side == w.t.number { s.reads = 0 } }
+	w.accepts = {}
+	return ready.take(&w.engine, w.got[:most], at_most)
+}
+
 // pass lets a little time go by, as every call to the kernel does. The other threads run meanwhile. Sometimes it is no time at all, and what
 // would happen at this moment has not happened yet.
 pass :: proc(w: ^World) {
@@ -99,7 +106,7 @@ state :: proc(w: ^World, what: int) -> (in_, out, hup: bool) {
 // state_of_a_client is the same for the descriptor of a client or of a door. There the end of what comes is asked for as well.
 @(private)
 state_of_a_client :: proc(w: ^World, fd: int) -> (in_, out, hup: bool) {
-	if fd > LISTENER - MOST_DOORS { return len(w.backlogs[LISTENER - fd]) > 0, false, false }
+	if fd > LISTENER - MOST_SOCKETS { return len(w.backlogs[LISTENER - fd]) > 0, false, false }
 	s := &w.socks[w.fds[fd]]
 	in_, out, _ = state(w, w.fds[fd])
 	return in_, out, s.ended || s.reset || s.stopped
@@ -128,7 +135,7 @@ ready_watch :: proc(fd: i32) {
 	pass(w)
 	if w.failure != "" { return }
 	x := &w.watches[fd]
-	if fd <= LISTENER - MOST_DOORS && w.fds[fd] == NOBODY { fail(w, "the kernel is to watch descriptor %d, which is closed", fd); return }
+	if fd <= LISTENER - MOST_SOCKETS && w.fds[fd] == NOBODY { fail(w, "the kernel is to watch descriptor %d, which is closed", fd); return }
 	if x.on { fail(w, "the kernel is to watch descriptor %d a second time", fd); return }
 	x.on = true
 	has_news(w, int(fd))
@@ -144,6 +151,15 @@ ready_watch_writes :: proc(fd: i32, watched: bool) {
 	if x.on != watched { fail(w, "the kernel watches descriptor %d: %v, and the caller does not know that", fd, x.on); return }
 	x.on, x.writes = true, true
 	has_news(w, int(fd)); has_news(w, int(fd), true)
+}
+
+ready_unwatch :: proc(fd: i32, writes: bool) {
+	w := here
+	pass(w)
+	if w.failure != "" { return }
+	x := &w.watches[fd]
+	if !x.on || x.writes != writes { fail(w, "the kernel is to forget descriptor %d, and knows something else of it", fd); return }
+	x^ = {}
 }
 
 ready_listen :: proc(fd: i32, has, want: [2]ready.Mode, known: bool) -> int {
@@ -198,8 +214,6 @@ ready_wait :: proc(e: ^ready.Engine, at_most: i64) {
 	w := here
 	t := w.t
 	if len(e.turn) > 0 { fail(w, "a list of %d descriptors is gone through, and stays", len(e.turn)); return }
-	for &s in w.socks { if s.side == t.number { s.reads = 0 } }
-	t.accepts = {}
 	pass(w)
 	if w.failure != "" { return }
 	// Whoever has rung ends the sleep, whether there is something else or not.
@@ -238,7 +252,7 @@ ready_wait :: proc(e: ^ready.Engine, at_most: i64) {
 		out &&= x.writes
 		if apart { in_ &&= x.news; out &&= x.room; hup &&= x.news || x.writes }
 		x.news, x.room = false, false
-		if !(in_ || out || hup) { if !chance(&w.c, w.f.idle_talk) { continue }; in_ = true; if fd <= LISTENER - MOST_DOORS { w.socks[w.fds[fd]].empty = false } }
+		if !(in_ || out || hup) { if !chance(&w.c, w.f.idle_talk) { continue }; in_ = true; if fd <= LISTENER - MOST_SOCKETS { w.socks[w.fds[fd]].empty = false } }
 		told += 1
 		if w.telling { tell(w, "kernel  descriptor %d:%s%s%s", fd, " something to read" if in_ else "", " room to write" if out else "", " the end" if hup else "") }
 		ready.happened(e, i32(fd), in_, out, hup)

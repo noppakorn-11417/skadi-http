@@ -1,9 +1,17 @@
-data, more, end	70	Recv1 8 bytes; Recv1 0, ended
-data and end at once	70	Recv1 5 bytes; Recv1 0, ended
-armed after everything	70	Recv1 5 bytes; Recv1 0, ended
-again after the end	70	Recv1 0, ended; Recv2 0, ended
+data, more, end	70	Recv1 8 bytes; Recv1 0, ended, more is there
+data and end at once	70	Recv1 5 bytes; Recv1 0, ended, more is there
+armed after everything	70	Recv1 5 bytes; Recv1 0, ended, more is there
+again after the end	70	Recv1 0, ended, more is there; Recv2 0, ended, more is there
 no buffer	70	Recv1 -105, ended
 more than the buffers	70	Recv1 128 bytes; Recv1 -105, ended; Recv2 22 bytes
+piece by piece	10	Recv1 4 bytes, ended, more is there; Recv2 4 bytes, ended, more is there; Recv3 2 bytes, ended
+a piece that is all	10	Recv1 4 bytes, ended; Recv2 1 bytes, ended
+a piece, and nothing is there	10	Recv1 4 bytes, ended, more is there; Recv2 6 bytes
+a piece, and no buffer	10	Recv1 -105, ended; Recv2 4 bytes, ended, more is there
+a piece, and the end after it	10	Recv1 4 bytes, ended, more is there; Recv2 2 bytes, ended, more is there; Recv3 0, ended, more is there
+a piece after a reset	10	Recv1 4 bytes, ended, more is there; Recv2 4 bytes, ended, more is there
+cancel a piece	10	Cancel1 0; Recv1 -125, ended; Recv2 5 bytes
+pieces from two buffers	10	Recv1 40 bytes, ended, more is there; Recv2 40 bytes, ended, more is there; Recv2 -105, ended
 reset, nothing before	70	Recv1 -104, ended
 reset after data	70	Recv1 5 bytes; Recv1 -104, ended
 reset right after data	4000	Recv1 5 bytes

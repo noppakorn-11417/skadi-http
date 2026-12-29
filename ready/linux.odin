@@ -27,6 +27,7 @@ when !PRETENDED {
 		ev.data.fd = raw(fd)
 		linux.epoll_ctl(raw(poll), .MOD if watched else .ADD, raw(fd), &ev)
 	}
+	@(private) sys_unwatch :: proc(poll, fd: i32, _: bool) { linux.epoll_ctl(raw(poll), .DEL, raw(fd), nil) }
 
 	// sys_listen is for the descriptors of others. Whoever wants to hear a thing once is not told again before he asks. What stays is said
 	// each time that somebody looks and it is still so.

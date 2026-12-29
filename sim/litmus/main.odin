@@ -163,7 +163,7 @@ one :: proc(s: script.Script) -> string {
 	for step in s.steps {
 		switch v in step {
 		case script.Ask:
-			op := io.Op{kind = v.kind, fd = server, user = {kind = v.kind, slot = v.name}, data = data[:v.size], now = v.now, both = v.both, out = v.out, stays = v.stays}
+			op := io.Op{kind = v.kind, fd = server, user = {kind = v.kind, slot = v.name}, data = data[:v.size], most = v.most, now = v.now, both = v.both, out = v.out, stays = v.stays}
 			closed |= v.kind == .Close
 			if v.target != .None { op.target = {kind = v.target, slot = v.of} }
 			ask(op)

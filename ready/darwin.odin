@@ -46,6 +46,11 @@ when !PRETENDED {
 		ev := [2]kqueue.KEvent{{ident = uintptr(fd), filter = .Write, flags = {.Add, .Clear}}, {ident = uintptr(fd), filter = .Read, flags = {.Add, .Clear}}}
 		_, _ = kqueue.kevent(kqueue.KQ(poll), ev[:1 if watched else 2], nil, nil)
 	}
+	@(private)
+	sys_unwatch :: proc(poll, fd: i32, writes: bool) {
+		ev := [2]kqueue.KEvent{{ident = uintptr(fd), filter = .Read, flags = {.Delete}}, {ident = uintptr(fd), filter = .Write, flags = {.Delete}}}
+		_, _ = kqueue.kevent(kqueue.KQ(poll), ev[:2 if writes else 1], nil, nil)
+	}
 
 	// sys_listen is for the descriptors of others. Whoever wants to hear a thing once is not told again before he asks. What stays is said
 	// each time that somebody looks and it is still so. Here those who read and those who write are two things.
@@ -104,7 +109,11 @@ when !PRETENDED {
 		gone: c.int
 		size := posix.socklen_t(size_of(gone))
 		if n > 0 {
-			if posix.getsockopt(raw(fd), posix.SOL_SOCKET, .ERROR, &gone, &size) == .OK { #partial switch posix.Errno(gone) { case .ECONNRESET, .EPIPE, .ETIMEDOUT: return io.RESET } }
+			if posix.getsockopt(raw(fd), posix.SOL_SOCKET, .ERROR, &gone, &size) == .OK {
+				#partial switch posix.Errno(gone) {
+				case .ECONNRESET, .EPIPE, .ETIMEDOUT: return io.RESET
+				}
+			}
 			return int(n)
 		}
 		// Nothing is there. Is anybody?

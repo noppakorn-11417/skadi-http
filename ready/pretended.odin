@@ -6,6 +6,7 @@ PRETENDED :: #config(SKADI_SIM, false)
 Kernel :: struct {
 	watch:        proc(fd: i32),
 	watch_writes: proc(fd: i32, watched: bool),
+	unwatch:      proc(fd: i32, writes: bool),
 	listen:       proc(fd: i32, has, want: [2]Mode, known: bool) -> int,
 	forget:       proc(fd: i32, has: [2]Mode),
 	is_ready:     proc(fd: i32, out: bool) -> bool,
@@ -27,6 +28,7 @@ when PRETENDED {
 	@(private) poll_make        :: proc() -> i32 { return 0 }
 	@(private) sys_watch        :: proc(_, fd: i32) { kernel.watch(fd) }
 	@(private) sys_watch_writes :: proc(_, fd: i32, watched: bool) { kernel.watch_writes(fd, watched) }
+	@(private) sys_unwatch      :: proc(_, fd: i32, writes: bool) { kernel.unwatch(fd, writes) }
 	@(private) sys_listen       :: proc(_, fd: i32, has, want: [2]Mode, known: bool) -> int { return kernel.listen(fd, has, want, known) }
 	@(private) sys_forget       :: proc(_, fd: i32, has: [2]Mode) { kernel.forget(fd, has) }
 	@(private) sys_wait         :: proc(e: ^Engine, at_most: i64) { kernel.wait(e, at_most) }

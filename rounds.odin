@@ -1,5 +1,7 @@
 package skadi
 
+import "core:sync"
+import crew "crew"
 import loop "loop"
 
 // The threads of a server go round: they sleep until something happens, and call whoever wanted to know. A program can ask to be called too.
@@ -27,6 +29,12 @@ is_there  :: loop.is_there
 tell      :: loop.tell     // the only one for other threads
 hold      :: loop.hold
 let_go    :: loop.let_go
+
+// have_besides says how many connections the program has on this thread itself, such as those that it got through `leaves`. Whoever comes goes to
+// the thread that has the fewest in all.
+have_besides :: proc(l: ^Loop, count: int) {
+	if m := (^crew.Member)(l.guest.data); m != nil { sync.atomic_store_explicit(&m.others, count, .Relaxed) }
+}
 
 // A thread without a server can have a loop as well: begin_loop makes it, each `tick` is one round, and end_loop ends it.
 begin_loop :: loop.begin

@@ -234,9 +234,9 @@ https_at_the_end :: proc(t: ^testing.T) {
 		waits, idle, silent := call(t, s.port), call(t, s.port), connect(t, &s)
 		says(idle, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
 		expect(t, hears(idle, "hello"), "200 OK", "hello")
-		before := sync.atomic_load(&waiting)
-		says(waits, "GET /slow HTTP/1.1\r\nHost: a\r\n\r\n")
-		for sync.atomic_load(&waiting) == before { time.sleep(time.Millisecond) }
+		before := sync.atomic_load(&waiting[1])
+		says(waits, "GET /slow?who=1 HTTP/1.1\r\nHost: a\r\n\r\n")
+		for sync.atomic_load(&waiting[1]) == before { time.sleep(time.Millisecond) }
 		skadi.stop(&s)
 		for c in ([2]^Caller{idle, waits}) {
 			answer := hears(c, "nobody says this")
@@ -248,10 +248,9 @@ https_at_the_end :: proc(t: ^testing.T) {
 		n, _ := net.recv_tcp(silent, b[:])
 		testing.expect(t, n == 0, "who has said nothing goes without a word")
 		net.close(silent)
-		skadi.wait(&s)
+		wait(&s)
 		side.free(side)
 	}
-	time.sleep(40 * time.Millisecond)      // the thread that answers has to be gone before the memory is counted
 }
 
 @(test)

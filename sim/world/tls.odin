@@ -263,6 +263,8 @@ ONLY_H2 := []string{"h2"}
 speak_as :: proc(w: ^World, who, groups, shares, suites, protocols: int) {
 	c := &w.clients[who]
 	c.secure = true
+	// Nobody can go on with a connection when he does not have its keys.
+	for &k in c.wants { if k.kind == .Elsewhere || k.kind == .Elsewhere_With_A_Body { k.status, k.n = 501, 0 } }
 	tls13.config_default(&c.mine)
 	c.mine.random = {random_bytes, w}
 	c.mine.groups, c.mine.shares, c.mine.suites = GROUPS_OF_A_CLIENT[groups], shares, SUITES_OF_A_CLIENT[suites]

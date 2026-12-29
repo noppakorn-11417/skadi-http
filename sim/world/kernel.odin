@@ -10,11 +10,11 @@ import "core:fmt"
 import core "../../core"
 import io "../../io"
 
-Event_Kind :: enum u8 { Run, Wake, Connect, To_Server, End_To_Server, Reset_To_Server, To_Client, Reset_To_Client, Client, Answer, Line, Tell, Stop, Renew }
+Event_Kind :: enum u8 { Run, Wake, Connect, To_Server, End_To_Server, Reset_To_Server, To_Client, Reset_To_Client, Client, Answer, Line, Tell, Stop, Renew, Elsewhere }
 Event :: struct { at: i64, order: u32, kind: Event_Kind, who: i32, n: i32 }
 
 FDS      :: 64
-LISTENER :: FDS - 1             // of the first door. The second one is below it
+LISTENER :: FDS - 1             // the first socket of the first door. The others are below it
 FIRST_FD :: 0                   // a descriptor like any other
 NOBODY   :: -1
 LINES    :: 1 << 20             // what is this large in `fds` is a line, and not a client: see lines.odin
@@ -66,6 +66,7 @@ Socket :: struct {
 	reads:     int,      // so many reads since the thread has asked for news
 	gone:      bool,     // nobody has it any more
 	refused:   bool,
+	elsewhere: bool,     // the server has given it to somebody else
 	known:     int,      // so much of it the server knows by now
 	knows_at:  i64,      // and since then what its client has done
 	said_all:  bool,     // the server has said goodbye, or ends the connection
@@ -292,7 +293,7 @@ judge_the_handshake :: proc(w: ^World, s: ^Socket) {
 }
 
 // has_descriptor: a cancel with a target finds it by its name, also when the descriptor is closed already.
-has_descriptor :: proc(op: io.Op) -> bool { return op.fd <= LISTENER - MOST_DOORS && !((op.kind == .Cancel || op.kind == .Unwait) && op.target != {}) }
+has_descriptor :: proc(op: io.Op) -> bool { return op.fd <= LISTENER - MOST_SOCKETS && !((op.kind == .Cancel || op.kind == .Unwait) && op.target != {}) }
 
 // is_paused: more of this client is there than anybody wants now, and as long as it is not read the kernel does not say what comes behind it.
 is_paused :: proc(w: ^World, fd: i32) -> bool {
@@ -332,6 +333,7 @@ let_go :: proc(w: ^World, sock: int) {
 	if s.refs > 0 || s.gone { return }
 	// Nobody has it any more. With unread data the client gets a reset, and loses what is still on the way.
 	s.gone, s.gone_at = true, w.now
+	if s.elsewhere { if s.reset { return }; if s.arrived > s.read { throw_away(w, sock) } else { s.shut = true; deliver(w, sock) }; return }
 	// Nobody waits for a client when the kernel has said that it is gone.
 	if s.told_at > 0 && !w.stalled { if late := w.now - s.told_at; late > w.f.tolerance { fail(w, "client %d is gone and the server knows it, and keeps its connection for %d us", s.client, late) } }
 	if s.reset {
@@ -404,7 +406,7 @@ some :: proc(w: ^World, n, percent: int) -> int {
 // has to say who has kept a client out.
 free_fd :: proc(w: ^World, for_a_line := false) -> int {
 	first, clients := -1, 0
-	for x, n in w.fds[:LISTENER - MOST_DOORS + 1] {
+	for x, n in w.fds[:LISTENER - MOST_SOCKETS + 1] {
 		if x == NOBODY { if first < 0 { first = n } } else if x < LINES { clients += 1 }
 	}
 	return first if for_a_line || clients < w.f.descriptors else -1
@@ -432,6 +434,9 @@ run_flight :: proc(w: ^World, i: int) {
 	}
 	switch op.kind {
 	case .None, .Give, .Stray, .Bell:
+	case .Leave:
+		post(w, op.user, 0)
+		retire(w, f)
 	case .Wait:
 		// It says one thing, and then it is over. Whoever wants to hear more asks again.
 		in_, out, hup := state(w, f.sock)
@@ -457,11 +462,13 @@ run_flight :: proc(w: ^World, i: int) {
 		go_again(w, i)
 	case .Recv:
 		s := &w.socks[f.sock]
+		// It looks for a buffer before it looks whether anything is there.
+		if fresh && len(w.ring) == 0 { post(w, op.user, io.NO_BUFFERS); retire(w, f); return }
 		if s.arrived > s.read {
 			if len(w.ring) == 0 { post(w, op.user, io.NO_BUFFERS); retire(w, f); return }
 			id := w.ring[0]
 			from := int(w.pieces[id].at) if w.f.dense else 0
-			n := some(w, min(s.arrived - s.read, w.config.buffer_size - from), w.f.cut)
+			n := some(w, min(s.arrived - s.read, w.config.buffer_size - from, op.most if op.most > 0 else max(int)), w.f.cut)
 			// With dense buffers it stays the first one until it is full.
 			full := !w.f.dense || from + n == w.config.buffer_size
 			if full { ordered_remove(&w.ring, 0) }
@@ -472,8 +479,10 @@ run_flight :: proc(w: ^World, i: int) {
 			s.read += n
 			// There is room again for what the client wants to send.
 			look(w, s.client)
-			if chance(&w.c, w.f.end_recv) { post(w, op.user, n, {.Buffer}, id, said); retire(w, f); return }
-			post(w, op.user, n, {.Buffer, .More}, id, said)
+			// For the kernel the end is something that is there, too.
+			rest := io.Flags{.Rest} if s.arrived > s.read || s.ended else {}
+			if op.most > 0 || chance(&w.c, w.f.end_recv) { post(w, op.user, n, {.Buffer} + rest, id, said); retire(w, f); return }
+			post(w, op.user, n, {.Buffer, .More} + rest, id, said)
 			// What happened together with the data can be lost: when that was all of it, nobody looks again. The real one does so with a
 			// reset, and with a shutdown behind a reset.
 			if s.arrived == s.read && (s.reset || s.stopped) && !s.ended && chance(&w.c, w.f.deaf) { s.deaf = true }
@@ -482,12 +491,13 @@ run_flight :: proc(w: ^World, i: int) {
 			res := 0 if !s.reset || s.told else io.RESET
 			if s.reset { s.told = true }
 			// The flag says whether there is a buffer, and not the result. Linux gives none here, and does not promise it.
+			rest := io.Flags{.Rest} if s.ended && !s.reset else {}
 			if len(w.ring) > 0 && !w.f.dense && chance(&w.c, w.f.empty) {
 				id := w.ring[0]
 				ordered_remove(&w.ring, 0)
 				w.owner[id] = .Queue
-				post(w, op.user, res, {.Buffer}, id)
-			} else { post(w, op.user, res) }
+				post(w, op.user, res, {.Buffer} + rest, id)
+			} else { post(w, op.user, res, rest) }
 			retire(w, f)
 		}
 	case .Send:

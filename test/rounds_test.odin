@@ -26,9 +26,12 @@ two_ends :: proc(t: ^testing.T) -> (pair: [2]posix.FD) {
 rounds :: proc(l: ^skadi.Loop, n: int) { for _ in 0 ..< n { skadi.tick(l, time.Millisecond) } }
 @(private = "file")
 so_far :: proc(n: ^Notes) -> string { s := strings.join(n.said[:], " ", context.temp_allocator); clear(&n.said); return s }
+// heard goes round until somebody is called, however long the kernel takes for it.
+@(private = "file")
+heard :: proc(n: ^Notes) -> string { for start := time.tick_now(); len(n.said) == 0 && time.tick_since(start) < 5 * time.Second; { skadi.tick(n.l, time.Millisecond) }; return so_far(n) }
 
 @(test)
-who_is_called_and_when :: proc(t: ^testing.T) {
+who_is_called_and_when :: proc(t: ^testing.T) { on_its_own(t, proc(t: ^testing.T) {
 	for by_ready in ([2]bool{false, true}) {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, runtime.heap_allocator())
@@ -60,16 +63,14 @@ who_is_called_and_when :: proc(t: ^testing.T) {
 		testing.expect_value(t, so_far(&n), "Late")
 		n.wait = skadi.wait_for(l, here, .In, &n, wait, limit = time.Minute)
 		skadi.wait_for(l, here, .Out, &n, proc(n: ^Notes, e: skadi.Event) { append(&n.said, "room") })
-		rounds(l, 3)
-		testing.expect_value(t, so_far(&n), "room")
+		testing.expect_value(t, heard(&n), "room")
 		posix.send(there, &byte[0], 3, {})
-		rounds(l, 3)
-		testing.expect_value(t, so_far(&n), "Ready")
+		testing.expect_value(t, heard(&n), "Ready")
 
 		// To watch: in every round until somebody has read it, and never again after it was taken back.
 		n.watch = skadi.watch(l, here, .In, &n, proc(n: ^Notes, e: skadi.Event) { append(&n.said, "more") })
-		rounds(l, 3)
-		testing.expect(t, len(n.said) >= 2, "whoever has not read is called again")
+		testing.expect_value(t, heard(&n), "more")
+		testing.expect(t, heard(&n) != "", "whoever has not read is called again")
 		posix.recv(here, &byte[0], len(byte), {})
 		rounds(l, 2)
 		clear(&n.said)
@@ -85,12 +86,10 @@ who_is_called_and_when :: proc(t: ^testing.T) {
 		posix.recv(here, &byte[0], len(byte), {})
 		skadi.wait_for(l, here, .In, &n, wait)
 		posix.close(there)
-		rounds(l, 3)
-		testing.expect_value(t, so_far(&n), "Ready")
+		testing.expect_value(t, heard(&n), "Ready")
 		posix.close(here)
 		skadi.wait_for(l, posix.FD(1 << 20), .In, &n, wait)
-		rounds(l, 3)
-		testing.expect_value(t, so_far(&n), "Failed")
+		testing.expect_value(t, heard(&n), "Failed")
 
 		// The second one who begins gets the same, and it goes with the last one. Whoever still waits is not called.
 		again, _ := skadi.begin_loop(by_ready)
@@ -103,11 +102,11 @@ who_is_called_and_when :: proc(t: ^testing.T) {
 		delete(n.said)
 		for _, x in track.allocation_map { testing.expectf(t, false, "%d bytes are left, from %v", x.size, x.location) }
 	}
-}
+}) }
 
 // Four threads tell one that sleeps. Each is heard in its order, and nothing is lost.
 @(test)
-what_others_tell :: proc(t: ^testing.T) {
+what_others_tell :: proc(t: ^testing.T) { on_its_own(t, proc(t: ^testing.T) {
 	EACH :: 20_000
 	context.allocator = runtime.heap_allocator()      // the one of the tests is for a single thread
 	for by_ready in ([2]bool{false, true}) {
@@ -131,7 +130,7 @@ what_others_tell :: proc(t: ^testing.T) {
 		for x in threads { thread.join(x); thread.destroy(x) }
 		skadi.end_loop()
 	}
-}
+}) }
 
 // ---- With a server ----
 

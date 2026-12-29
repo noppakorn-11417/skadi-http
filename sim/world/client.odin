@@ -8,7 +8,7 @@ import "../../tls13"
 // A client has a script, which is all that it will ever send, and knows which answers have to come. It judges what it
 // gets byte by byte, and when the connection ends too early it asks whether the server had a right to do that.
 
-Want_Kind :: enum u8 { Now, Wait, Big, Echo, Chunked, Unknown, Broken, Too_Large, Long_Head, Endless, Waits, Head, Old, Whole, Head_Of_Big, Ask }
+Want_Kind :: enum u8 { Now, Wait, Big, Echo, Chunked, Unknown, Broken, Too_Large, Long_Head, Endless, Waits, Head, Old, Whole, Head_Of_Big, Elsewhere, Elsewhere_With_A_Body, Ask }
 
 Want :: struct {
 	kind:        Want_Kind,
@@ -20,6 +20,8 @@ Want :: struct {
 	begun:       bool,      // the first of them is there
 	close:       bool,      // the client asks for the connection to end after it
 	first, last: i64,       // when its first and its last byte came to the machine of the server
+	body_at:     int,       // where in the script a body with a length begins. 0: there is none
+	dawdled:     bool,      // so little of that had come at some moment that the server could give up
 	pause:       int,       // from here in the script on, it waits for a word of the server before it says the rest. 0: it does not wait
 	go_on:       bool,      // that word was there, or it has waited for long enough
 	heard:       bool,      // the word was there
@@ -76,6 +78,9 @@ Client :: struct {
 	status:    int,
 	last:      bool,
 	// for the judge
+	fair:      int,         // when its request is there, so many of others may be answered before it. 0: nobody counts
+	called:    int,         // so many of its requests the handler has seen
+	passed:    int,         // and since the next one is there so many of others
 	moved_at:  i64,         // when bytes came last, or began to wait
 	worst:     i64,         // the longest time that bytes waited for this client
 	// with TLS
@@ -246,9 +251,22 @@ send_end :: proc(w: ^World, who: int) {
 
 // slow says whether a request took so long to come that the server may give up. Or the new keys before it did: as long as a record is not whole,
 // nobody can say what it is.
-slow :: proc(w: ^World, k: ^Want) -> bool {
+slow :: proc(w: ^World, s: ^Socket, k: ^Want) -> bool {
+	if has_its_pace(w, k) && k.first > 0 { return k.dawdled || k.last == 0 && dawdles(w, s, k) }
 	too_long :: proc(w: ^World, first, last: i64) -> bool { return first > 0 && (last == 0 || last - first > w.config.request_us - w.f.tolerance) }
 	return too_long(w, k.first, k.last) || too_long(w, k.keys.first, k.keys.last)
+}
+
+// has_its_pace: for so many bytes of a body its client has more time. Around the chunks of one there are bytes that do not count, and with TLS too, so there
+// the judge knows less.
+@(private)
+has_its_pace :: proc(w: ^World, k: ^Want) -> bool { return w.config.pace > 0 && k.body_at > 0 && !w.tls.on }
+
+// dawdles says whether the time for a request is up now, with what has come of it.
+@(private)
+dawdles :: proc(w: ^World, s: ^Socket, k: ^Want) -> bool {
+	came := i64(clamp(s.arrived - k.body_at, 0, k.end - k.body_at))
+	return w.now - k.first > w.config.request_us + came * 1_000_000 / w.config.pace - w.f.tolerance
 }
 
 hear :: proc(w: ^World, who: int, data: []u8) {
@@ -265,6 +283,7 @@ hear :: proc(w: ^World, who: int, data: []u8) {
 				case .Wait: good = fmt.bprintf(text[:], "wait %d", k.id)[c.body_at]
 				case .Ask: good = fmt.bprintf(text[:], "ask %d", k.id)[c.body_at]
 				case .Big, .Echo, .Chunked, .Waits: good = big_byte(k.id, c.body_at)
+				case .Elsewhere, .Elsewhere_With_A_Body: good = fmt.bprintf(text[:], "elsewhere %d", k.id)[c.body_at]
 				case .Head, .Head_Of_Big: fail(w, "client %d only wants the head of answer %d, and gets a body", who, c.answered); return
 				case .Unknown, .Broken, .Too_Large, .Long_Head, .Endless:
 				}
@@ -300,10 +319,10 @@ hear :: proc(w: ^World, who: int, data: []u8) {
 		if status == 500 && refused_since(&w.memory, w.socks[c.sock].accepted) && c.last { c.lost = true; c.closing = true; return }
 		// The answer to a question can get lost in two ways: the database is gone, or there is no memory for the letter with it.
 		no_answer := status == 503 && k.kind == .Ask && w.gone_asks[k.id] || status == 500 && (k.kind == .Ask || k.kind == .Wait) && w.papers.refused > 0
-		if status != k.status && !(status == 408 && (slow(w, k) || c.attacked)) && !no_answer { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
+		if status != k.status && !(status == 408 && (slow(w, &w.socks[c.sock], k) || c.attacked)) && !no_answer { fail(w, "client %d: answer %d is %d and not %d", who, c.answered, status, k.status); return }
 		if status == k.status && size != k.n { fail(w, "client %d: answer %d has %d bytes and not %d", who, c.answered, size, k.n); return }
 		if (k.close || status >= 400 && status != 404 && !no_answer) && !c.last { fail(w, "client %d: answer %d does not say that it is the last one", who, c.answered); return }
-		if c.last && !k.close && (status < 400 || status == 404 || no_answer) && w.stopped_at == 0 { fail(w, "client %d: answer %d is the last one for no reason", who, c.answered); return }
+		if c.last && !k.close && !w.socks[c.sock].elsewhere && (status < 400 || status == 404 || no_answer) && w.stopped_at == 0 { fail(w, "client %d: answer %d is the last one for no reason", who, c.answered); return }
 		c.in_body, c.body_at, c.body_left = true, 0, size if k.kind != .Head && k.kind != .Head_Of_Big else 0
 		if c.body_left == 0 { answer_done(w, who) }
 	}
@@ -322,7 +341,7 @@ answer_done :: proc(w: ^World, who: int) {
 judge_the_end :: proc(w: ^World, who: int) {
 	c := &w.clients[who]
 	s := &w.socks[c.sock]
-	if c.lost || s.refused || refused_since(&w.memory, s.accepted) || s.accepted == 0 { return }
+	if c.lost || s.refused || s.elsewhere || refused_since(&w.memory, s.accepted) || s.accepted == 0 { return }
 	// The server had to stop, and nobody had any time left.
 	if out_of_time(w) { return }
 	unread := max(c.worst, w.now - c.moved_at if s.delivered < len(s.stream) else 0) > w.config.write_us - w.f.tolerance
@@ -354,7 +373,7 @@ judge_the_end :: proc(w: ^World, who: int) {
 	if unread { return }
 	if c.attacked && (TOLD[c.attack] == .Close_Notify || !c.struck) { return }
 	if c.struck { fail(w, "client %d has done %v, and nobody tells it what is wrong", who, c.attack); return }
-	if slow(w, k) { fail(w, "client %d was too slow, and nobody tells it", who); return }
+	if slow(w, s, k) { fail(w, "client %d was too slow, and nobody tells it", who); return }
 	fail(w, "client %d gets %d of %d answers, and then the connection ends", who, c.answered, len(c.wants))
 }
 
@@ -365,7 +384,7 @@ write_script :: proc(w: ^World, who, count: int) {
 	for i in 0 ..< count {
 		id := u32(who * 16 + i + 1)
 		k := Want{id = id, status = 200, begin = strings.builder_len(b)}
-		kinds := [?]Want_Kind{.Now, .Now, .Now, .Wait, .Wait, .Big, .Big, .Echo, .Echo, .Chunked, .Chunked, .Unknown, .Broken, .Too_Large, .Long_Head, .Endless, .Waits, .Waits, .Head, .Old, .Whole, .Head_Of_Big}
+		kinds := [?]Want_Kind{.Now, .Now, .Now, .Wait, .Wait, .Big, .Big, .Echo, .Echo, .Chunked, .Chunked, .Unknown, .Broken, .Too_Large, .Long_Head, .Endless, .Waits, .Waits, .Head, .Old, .Whole, .Head_Of_Big, .Elsewhere, .Elsewhere_With_A_Body}
 		k.kind = kinds[pick(&w.c, len(kinds) if !w.c.small else 7)]
 		if w.f.database && pick(&w.c, 3) == 1 { k.kind = .Ask }
 		k.close = chance(&w.c, w.f.asks_to_close)
@@ -387,6 +406,7 @@ write_script :: proc(w: ^World, who, count: int) {
 		case .Echo, .Too_Large:
 			k.n = pick(&w.c, w.config.body_max + 1) if k.kind == .Echo else w.config.body_max + 1 + pick(&w.c, 300)
 			fmt.sbprintf(&b, "POST /echo HTTP/1.1\r\nhost: a\r\ncontent-length: %d\r\n%s\r\n", k.n, last)
+			k.body_at = strings.builder_len(b) if k.kind == .Echo else 0
 			for j in 0 ..< k.n { strings.write_byte(&b, big_byte(id, j)) }
 			if k.kind == .Too_Large { k.n, k.status = 0, 413 }
 		case .Chunked:
@@ -432,6 +452,17 @@ write_script :: proc(w: ^World, who, count: int) {
 		case .Whole:
 			k.n = len(fmt.bprintf(text[:], "now %d", id))
 			fmt.sbprintf(&b, "GET HTTP://b:80/now/%d?x HTTP/1.1\r\nhost: a\r\n%s\r\n", id, last)
+		case .Elsewhere:
+			k.n = len(fmt.bprintf(text[:], "elsewhere %d", id))
+			fmt.sbprintf(&b, "GET /elsewhere/%d HTTP/1.1\r\nhost: a\r\n%s\r\n", id, last)
+		case .Elsewhere_With_A_Body:
+			// What is too much for the server may be right for him, and he does not get a body that somebody has taken apart.
+			k.n = len(fmt.bprintf(text[:], "elsewhere %d", id))
+			size := pick(&w.c, 3 * w.config.body_max)
+			in_chunks := pick(&w.c, 2) == 1
+			if in_chunks { fmt.sbprintf(&b, "POST /elsewhere/%d HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n%s\r\n%x\r\n", id, last, size + 1) } else { fmt.sbprintf(&b, "POST /elsewhere/%d HTTP/1.1\r\nhost: a\r\ncontent-length: %d\r\n%s\r\n", id, size + 1, last) }
+			for j in 0 ..= size { strings.write_byte(&b, big_byte(id, j)) }
+			if in_chunks { strings.write_string(&b, "\r\n0\r\n\r\n") }
 		case .Unknown:
 			k.status = 404
 			fmt.sbprintf(&b, "GET /nowhere HTTP/1.1\r\nhost: a\r\n%s\r\n", last)
